@@ -102,7 +102,7 @@ describe('gbifCountOccurrences', () => {
         data: {
           reason: 'invalid_filter',
           recovery: {
-            hint: 'A blank filter is not a way to skip one — omit the field instead. Supply hasCoordinate or its alias isGeoreferenced alone, or both with equal values. Otherwise correct the named filter: geometry is a closed WKT ring in longitude latitude order, geoDistance is latitude,longitude,distance with the distance ending in km or m ("38.17,-3.95,25km"), ranges are "min,max", where "*" may stand for an open end, written with no whitespace between the "*" and the comma ("*,1990"), but never for the whole value, datasetKey is a UUID from gbif_search_datasets, publishingOrg is an organization UUID from gbif_search_publishers, gadmGid is an uppercase GADM GID such as ESP.1_1 from a GADM_LEVEL_0_GID through GADM_LEVEL_3_GID facet or the gadm field of gbif_get_occurrence, taxonKey takes a Backbone key and checklistTaxonKey a Catalogue of Life key such as 3WSJV from gbif_match_species, the second only with checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b and the first only without it, typeStatus and establishmentMeans take a concept the message lists, and country and publishingCountry come from COUNTRY or PUBLISHING_COUNTRY facets.',
+            hint: 'A blank filter is not a way to skip one — omit the field instead. Supply hasCoordinate or its alias isGeoreferenced alone, or both with equal values. Otherwise correct the named filter: geometry is a closed WKT ring in longitude latitude order, geoDistance is latitude,longitude,distance with the distance ending in km or m ("38.17,-3.95,25km"), ranges are "min,max", where "*" may stand for an open end, written with no whitespace between the "*" and the comma ("*,1990"), but never for the whole value, datasetKey is a UUID from gbif_search_datasets, publishingOrg is an organization UUID from gbif_search_publishers, gadmGid is an uppercase GADM GID such as ESP.1_1 from a GADM_LEVEL_0_GID through GADM_LEVEL_3_GID facet or the gadm field of gbif_get_occurrence, taxonKey takes a Backbone key and checklistTaxonKey a Catalogue of Life key such as 3WSJV from gbif_match_species, the second only with checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b and the first only without it, typeStatus and establishmentMeans take a concept the message lists, and country and publishingCountry take a GBIF code, exact title, or enum name, ignoring case. Take a canonical code from a COUNTRY or PUBLISHING_COUNTRY facet on gbif_occurrence_facets.',
           },
         },
       },
@@ -325,30 +325,19 @@ describe('gbifCountOccurrences', () => {
     );
   });
 
-  /** A lowercase or alpha-3 code counts zero upstream rather than erroring. */
-  it('rejects publishingCountry forms GBIF would answer with a silent zero', () => {
-    for (const bad of ['us', 'USA', 'United States', 'U', 'GBR', '']) {
-      expect(() => gbifCountOccurrences.input.parse({ publishingCountry: bad })).toThrow();
-    }
-    expect(() => gbifCountOccurrences.input.parse({ publishingCountry: 'US' })).not.toThrow();
-  });
-
-  /**
-   * #50 — a zero count is the worst place for the silent case to land, since the
-   * whole output is the number. Against taxonKey=212 + occurrenceStatus=PRESENT,
-   * `GB` counts 60,290,950 while `gb`, `Us`, `USA`, and `gb ` each count 0, and an
-   * empty string was dropped by the handler into an unfiltered count. `Britain`
-   * and ` GB` are in the list on shape rather than silence — the first draws an
-   * upstream 400, the second is trimmed upstream and answers correctly — so the
-   * schema states one accepted form rather than one form plus whatever GBIF
-   * happens to tolerate.
-   */
-  it('rejects country forms outside the canonical uppercase alpha-2 shape', () => {
-    for (const bad of ['gb', 'Us', 'uS', 'USA', 'GBR', 'Britain', 'gb ', ' GB', '']) {
-      expect(() => gbifCountOccurrences.input.parse({ country: bad })).toThrow();
-    }
-    expect(() => gbifCountOccurrences.input.parse({ country: 'GB' })).not.toThrow();
-  });
+  it.each(['publishingCountry', 'country'])(
+    'rejects an unresolved %s before a request',
+    async (field) => {
+      const r = await runToolContract(gbifCountOccurrences, { [field]: 'XX' });
+      expect(r.structuredContent).toMatchObject({
+        error: {
+          message: expect.stringContaining(field),
+          data: { reason: 'invalid_filter' },
+        },
+      });
+      expect(mockCountOccurrences).not.toHaveBeenCalled();
+    },
+  );
 
   /**
    * A zero count is the shape that misleads hardest here: it reads as "this region

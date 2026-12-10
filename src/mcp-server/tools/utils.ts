@@ -25,6 +25,7 @@ import {
   type RawTemporalCoverage,
   TYPE_STATUS_VALUES,
 } from '@/services/gbif/types.js';
+import { countryValue } from './country-filters.js';
 
 /**
  * The biological filters as an occurrence tool parses them: GBIF's own filter set,
@@ -406,22 +407,15 @@ function oneOrMany<T extends z.ZodType>(member: () => T, maxItems?: number) {
   ]);
 }
 
-/**
- * The uppercase ISO 3166-1 alpha-2 form, the only one `/occurrence/search` matches a
- * country filter by: `gb`, `USA`, and `Sweden` (GBIF's own name for the country)
- * answer 200 with zero records, and any other name draws HTTP 400 `Cannot parse
- * Britain into a known Country`.
- */
-export const alpha2CountryCode = (field: 'country' | 'publishingCountry') =>
-  z
-    .string()
-    .regex(
-      /^[A-Z]{2}$/,
-      `${field} must be an uppercase ISO 3166-1 alpha-2 code such as GB, US, or SE: GBIF matches no records for a lowercase ("gb") or alpha-3 ("USA") form or for its own name for a country ("Sweden"), and rejects any other name ("Britain").`,
-    );
+/** `country` on the occurrence tools: one country or any non-empty array of countries. */
+export const countryFilter = () => oneOrMany(() => countryValue);
 
-/** `country` on the occurrence tools: one code, or any non-empty array of them — all 253 GBIF knows fit its URL ceiling. */
-export const countryFilter = () => oneOrMany(() => alpha2CountryCode('country'));
+/** Explain what GBIF indexes and how to query all records of a known species. */
+export const IUCN_CATEGORY_NOTICE =
+  'GBIF applies iucnRedListCategory to the category indexed on each record. A record matched to a synonym can carry NE (Not Evaluated) even when its accepted species has a listed category. For a known species, use its accepted taxonKey, or checklistTaxonKey with the same Catalogue of Life checklistKey, and omit iucnRedListCategory to include synonym records.';
+
+/** Shared filter description keeping the upstream vocabulary visible. */
+export const IUCN_CATEGORY_FILTER_DESCRIPTION = `${IUCN_CATEGORY_NOTICE} Categories: CR Critically Endangered, EN Endangered, VU Vulnerable, NT Near Threatened, LC Least Concern, DD Data Deficient, EX Extinct, EW Extinct in the Wild, CD Conservation Dependent, NE Not Evaluated.`;
 
 /** `basisOfRecord` on the occurrence tools: one term, or a non-empty array of them. */
 export const basisOfRecordFilter = () => oneOrMany(() => z.enum(BASIS_OF_RECORD_VALUES));

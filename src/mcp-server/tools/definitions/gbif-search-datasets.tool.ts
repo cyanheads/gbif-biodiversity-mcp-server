@@ -7,6 +7,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getGbifService } from '@/services/gbif/gbif-service.js';
+import { COUNTRY_FILTER_FORMS, countryValue, normalizeCountryFilters } from '../country-filters.js';
 import { clampReadLimit, readLimitSchema } from '../read-limits.js';
 import { escapeMarkdownText, firstBlankFilter, isGbifUuid, stripHtml } from '../utils.js';
 
@@ -61,7 +62,7 @@ function buildNotice(args: {
 export const gbifSearchDatasets = tool('gbif_search_datasets', {
   title: 'Search Datasets',
   description:
-    'Search GBIF datasets by keyword, type, publishing country (uppercase ISO 3166-1 alpha-2), ' +
+    'Search GBIF datasets by keyword, type, publishing country, ' +
     'publishing organization, or hosting organization. ' +
     'The two organization filters answer different questions — publishingOrg matches the ' +
     'organization whose data it is, hostingOrg the organization whose installation serves it — ' +
@@ -84,15 +85,10 @@ export const gbifSearchDatasets = tool('gbif_search_datasets', {
       .describe(
         'Filter by dataset type. OCCURRENCE for observation records, CHECKLIST for species lists.',
       ),
-    publishingCountry: z
-      .string()
-      .regex(
-        /^[A-Z]{2}$/,
-        'publishingCountry must be an uppercase ISO 3166-1 alpha-2 code such as GB, US, or SE. Lowercase ("gb") and alpha-3 ("GBR") forms match no datasets upstream. A country name fails upstream ("Britain") unless it is the name GBIF itself uses ("Sweden"), which matches the same datasets as the code; only the code is accepted here.',
-      )
+    publishingCountry: countryValue
       .optional()
       .describe(
-        'ISO 3166-1 alpha-2 code, uppercase, of the organization that published the dataset (e.g., "GB", "US", "DE", "SE"). Lowercase and alpha-3 forms ("gb", "GBR") match nothing upstream, which is why only the uppercase two-letter form is accepted here — unlike the country filter on gbif_search_publishers, which resolves either form. Take a value from a PUBLISHING_COUNTRY facet on gbif_occurrence_facets; an uppercase pair GBIF does not assign ("XX") is rejected upstream by name.',
+        `Country of the organization that published the dataset. Use a value from a PUBLISHING_COUNTRY facet on gbif_occurrence_facets. ${COUNTRY_FILTER_FORMS}`,
       ),
     publishingOrg: z
       .string()
@@ -173,7 +169,7 @@ export const gbifSearchDatasets = tool('gbif_search_datasets', {
       .string()
       .optional()
       .describe(
-        'Guidance when results are empty, paging overshot, an oversized read limit was clamped, or more datasets match than the 125,000 offset+limit ceiling lets a caller page to. Absent when none applies.',
+        'Guidance when results are empty, a publishing country was normalized, paging overshot, an oversized read limit was clamped, or more datasets match than the 125,000 offset+limit ceiling lets a caller page to. Absent when none applies.',
       ),
   },
 
@@ -188,9 +184,9 @@ export const gbifSearchDatasets = tool('gbif_search_datasets', {
     {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.InvalidParams,
-      when: 'A string filter other than publishingCountry was supplied blank or whitespace-only (a blank publishingCountry fails earlier, at its uppercase pattern, as -32602 invalid_arguments), publishingOrg or hostingOrg is not a lowercase 8-4-4-4-12 hex UUID, publishingCountry is a two-letter code GBIF does not assign, or GBIF rejected another filter value as malformed.',
+      when: 'A string filter was supplied blank or whitespace-only, publishingOrg or hostingOrg is not a lowercase 8-4-4-4-12 hex UUID, publishingCountry names no country in the GBIF vocabulary, or GBIF rejected another filter value as malformed.',
       recovery:
-        'A blank filter is not a way to skip one — omit the field instead. Supply publishingOrg and hostingOrg exactly as gbif_search_publishers returns them in its key field — lowercase 8-4-4-4-12 hex; an organization name is not a key, and an upper-cased rendering matches nothing. publishingCountry is a code GBIF assigns, so take one from a PUBLISHING_COUNTRY facet on gbif_occurrence_facets.',
+        'A blank filter is not a way to skip one — omit the field instead. Supply publishingOrg and hostingOrg exactly as gbif_search_publishers returns them in its key field — lowercase 8-4-4-4-12 hex; an organization name is not a key, and an upper-cased rendering matches nothing. publishingCountry takes a GBIF code, exact title, or enum name, ignoring case. Take a canonical code from a PUBLISHING_COUNTRY facet on gbif_occurrence_facets.',
     },
   ],
 
@@ -250,11 +246,15 @@ export const gbifSearchDatasets = tool('gbif_search_datasets', {
       }
     }
 
+    const { publishingCountry, notices: countryNotices } = normalizeCountryFilters(
+      { publishingCountry: input.publishingCountry },
+      (message) => ctx.fail('invalid_filter', message),
+    );
     const raw = await getGbifService().searchDatasets(
       {
         ...(input.q !== undefined && { q: input.q }),
         ...(input.type && { type: input.type }),
-        ...(input.publishingCountry && { publishingCountry: input.publishingCountry }),
+        ...(publishingCountry !== undefined && { publishingCountry }),
         ...(input.publishingOrg !== undefined && { publishingOrg: input.publishingOrg }),
         ...(input.hostingOrg !== undefined && { hostingOrg: input.hostingOrg }),
         limit: input.limit,
@@ -292,7 +292,7 @@ export const gbifSearchDatasets = tool('gbif_search_datasets', {
       offset,
       bothOrgFilters: input.publishingOrg !== undefined && input.hostingOrg !== undefined,
     });
-    const combinedNotice = [clamp.notice, notice, overCeilingNotice(totalCount)]
+    const combinedNotice = [clamp.notice, ...countryNotices, notice, overCeilingNotice(totalCount)]
       .filter(Boolean)
       .join(' ');
     if (combinedNotice) ctx.enrich.notice(combinedNotice);

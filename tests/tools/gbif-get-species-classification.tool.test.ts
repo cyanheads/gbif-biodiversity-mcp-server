@@ -35,6 +35,26 @@ describe('gbifGetSpeciesClassification', () => {
     } as never);
   });
 
+  it('preserves literal names at each level of the Markdown lineage', async () => {
+    mockGetSpeciesParents.mockResolvedValue([
+      { key: 1, rank: 'KINGDOM', canonicalName: 'Animalia' },
+      { key: 96, rank: 'FAMILY', canonicalName: 'A &amp; B' },
+      { key: 97, rank: 'GENUS', canonicalName: 'A *minor*', scientificName: 'A *minor* C &amp; D' },
+    ]);
+    const result = await runToolContract(gbifGetSpeciesClassification, { taxonKey: 98 });
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      classification: [
+        { name: 'Animalia' },
+        { name: 'A &amp; B' },
+        { name: 'A *minor*', scientificName: 'A *minor* C &amp; D' },
+      ],
+    });
+    const text = JSON.stringify(result.content);
+    expect(text).toContain('FAMILY: **A &#38;amp; B**');
+    expect(text).toContain('GENUS: **A &#42;minor&#42;** [A &#42;minor&#42; C &#38;amp; D]');
+  });
+
   it('returns ordered classification chain', async () => {
     mockGetSpeciesParents.mockResolvedValue([
       { key: 1, rank: 'KINGDOM', canonicalName: 'Animalia', scientificName: 'Animalia' },

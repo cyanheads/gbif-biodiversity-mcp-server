@@ -4,7 +4,7 @@ description: Use with gbif_* tools to map where and when a taxon was recorded, l
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.1"
+  version: "1.2"
 ---
 
 ## Scope
@@ -13,7 +13,7 @@ GBIF indexes occurrence records (specimens, field observations, literature and s
 
 It does not:
 
-- Resolve a place name. A region is a country code, a `stateProvince` string taken from a facet, a GADM GID, a latitude/longitude box, a radius around a point (`geoDistance`), or a WKT polygon built from coordinates you already hold.
+- Geocode arbitrary place names. A region is a GBIF country (code or exact name), a `stateProvince` string taken from a facet, a GADM GID, a latitude/longitude box, a radius around a point (`geoDistance`), or a WKT polygon built from coordinates you already hold.
 - Search occurrence records by free text. Locality descriptions, collector notes, and identification remarks are not searchable; every occurrence filter is a structured Darwin Core field.
 - Measure abundance. Every occurrence count it returns is a number of records.
 
@@ -51,12 +51,14 @@ Facet bucket names are strings. Under the default checklist, a `SPECIES_KEY` buc
 
 Match the name (gate 1), take a total with `gbif_count_occurrences`, then break it down with `gbif_occurrence_facets` on COUNTRY, a GADM level (`includeLabels` names each area), STATE_PROVINCE, or YEAR (gate 6). Pull example records with `gbif_search_occurrences`, and open one with `gbif_get_occurrence` for its full GADM chain, identifiers, and media.
 
+For a known listed species, keep its accepted taxon key and omit `iucnRedListCategory` when counting all of its records. GBIF can assign `NE` to a record filed under a synonym. A category-filtered `SPECIES_KEY` ranking can therefore miss the species entirely.
+
 ### Species of a group in a region
 
 Two questions that sound alike:
 
 - **What the group contains taxonomically.** Walk `gbif_get_species_children` from the genus or family key, paging by offset, or list a genus's accepted species with `gbif_search_species` (`genus`, `rank` SPECIES, `status` ["ACCEPTED"]).
-- **What has been recorded in the area.** Facet on SPECIES_KEY with the group's `taxonKey` and the region filter, then advance `facetOffset` until no `truncated` flag comes back. The number of buckets across all pages is the species count. A scope ranking more than 500,001 buckets ends the walk at position 500,001 at any `facetLimit`, with `truncated` still set and a notice (when the next page would reach past it, the continuation names the `facetLimit` that lands exactly on it): split the group (a `taxonKey` per order or class) and walk each part from 0. `includeLabels` names each bucket's taxon in the same call; without it, each name costs a `gbif_get_species` call.
+- **What has been recorded in the area.** Facet on SPECIES_KEY with the group's `taxonKey` and the region filter, then follow the continuation notice. GBIF allows pages to start through `facetOffset` 10,000. If the final accessible page is truncated, split the group by order or class and walk each part from zero. Count distinct species keys across the pages and partitions. `includeLabels` names each bucket's taxon in the same call; without it, each name costs a `gbif_get_species` call.
 
 Records identified only to genus land in no SPECIES_KEY bucket. A genus-level count from the same scope shows how many records that leaves out.
 

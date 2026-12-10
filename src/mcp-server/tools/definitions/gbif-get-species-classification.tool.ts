@@ -7,6 +7,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { getGbifService } from '@/services/gbif/gbif-service.js';
 import type { RawParentNode } from '@/services/gbif/types.js';
+import { escapeMarkdownText } from '../utils.js';
 
 export const gbifGetSpeciesClassification = tool('gbif_get_species_classification', {
   title: 'Get Species Classification',
@@ -147,8 +148,10 @@ export const gbifGetSpeciesClassification = tool('gbif_get_species_classificatio
       ].filter(Boolean);
       const ids = keys.length > 0 ? ` (${keys.join(' · ')})` : '';
       const sci =
-        node.scientificName && node.scientificName !== name ? ` [${node.scientificName}]` : '';
-      lines.push(`${indent}${rank}: **${name}**${sci}${ids}`);
+        node.scientificName && node.scientificName !== name
+          ? ` [${escapeMarkdownText(node.scientificName)}]`
+          : '';
+      lines.push(`${indent}${rank}: **${escapeMarkdownText(name)}**${sci}${ids}`);
     }
     return [{ type: 'text', text: lines.join('\n') }];
   },

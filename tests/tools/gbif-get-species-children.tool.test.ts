@@ -38,6 +38,22 @@ describe('gbifGetSpeciesChildren', () => {
 
   afterEach(() => vi.unstubAllGlobals());
 
+  it('preserves literal checklist names on both surfaces', async () => {
+    const child = {
+      key: 97,
+      canonicalName: 'A *minor*',
+      scientificName: 'A *minor* B &amp; C',
+      vernacularName: 'Great _tit_',
+    };
+    mockGetSpeciesChildren.mockResolvedValue({ results: [child], endOfRecords: true });
+    const result = await runToolContract(gbifGetSpeciesChildren, { taxonKey: 96 });
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({ children: [child] });
+    const text = JSON.stringify(result.content);
+    expect(text).toContain('- **A &#42;minor&#42;** [A &#42;minor&#42; B &#38;amp; C]');
+    expect(text).toContain('Common name: Great &#95;tit&#95;');
+  });
+
   it('returns children and enrichment with pagination metadata', async () => {
     mockGetSpeciesChildren.mockResolvedValue({
       results: [

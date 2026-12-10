@@ -35,6 +35,31 @@ const SCOPE_RANKS = {
 
 type ScopeField = keyof typeof SCOPE_RANKS;
 
+/** GBIF can include fuzzy, wrong-rank, and wrong-kingdom alternatives even on a strict match. */
+function scopeAlternatives(
+  alternatives: NonNullable<RawSpeciesMatch['alternatives']>,
+  { name, rank, kingdom }: { name: string; rank: string; kingdom?: string },
+  familyKey: number | undefined,
+): string {
+  const canonicalName = name.trim().toLowerCase();
+  const kingdomName = kingdom?.trim().toLowerCase();
+  const candidates = alternatives
+    .filter(
+      (candidate) =>
+        candidate.matchType === 'EXACT' &&
+        candidate.rank === rank &&
+        (candidate.scientificName?.trim() || candidate.usageKey !== undefined) &&
+        candidate.canonicalName?.toLowerCase() === canonicalName &&
+        (kingdomName === undefined || candidate.kingdom?.toLowerCase() === kingdomName) &&
+        (familyKey === undefined || candidate.familyKey === familyKey),
+    )
+    .map(
+      (candidate) =>
+        `- ${candidate.scientificName?.trim() ? candidate.scientificName : 'Unknown scientific name; look up the usage key with gbif_get_species'} (kingdom: ${candidate.kingdom || 'unknown'}, status: ${candidate.status || 'unknown'}, backbone usage key: ${candidate.usageKey ?? 'unknown'})`,
+    );
+  return candidates.length > 0 ? `\n\nExact candidates:\n${candidates.join('\n')}` : '';
+}
+
 /**
  * Backbone key `/species/match` carries for the rank `field` names, or `undefined`
  * when the match did not reach that rank.
@@ -170,13 +195,13 @@ export const gbifSearchSpecies = tool('gbif_search_species', {
       .string()
       .optional()
       .describe(
-        'Scope the search to a family, by name — "Paridae", "Fagaceae". Resolved to its backbone key before the search runs, so an alternative family name lands on the taxon it is a synonym of ("Compositae" scopes to Asteraceae). Matched by its exact spelling in any letter case, never fuzzily; a name that is not a backbone family fails rather than being ignored. Supplied with genus, it must be that genus\'s own family. Omit the field to browse every family; a blank or whitespace-only value is rejected rather than dropped.',
+        'Scope the search to a family, by name — "Paridae", "Fagaceae". Resolved to its backbone key before the search runs, so an alternative family name lands on the taxon it is a synonym of ("Compositae" scopes to Asteraceae). Matched by its exact spelling in any letter case, never fuzzily. If an unresolved name has exact candidates, retry with the full scientific name of the intended family shown in the error, including its authorship. Supplied with genus, it must be that genus\'s own family. Omit the field to browse every family; a blank or whitespace-only value is rejected rather than dropped.',
       ),
     genus: z
       .string()
       .optional()
       .describe(
-        'Scope the search to a genus, by name — "Quercus", "Parus". Resolved to its backbone key before the search runs, and it is the narrowest of the three, so it is what scopes when kingdom or family is supplied too. Matched by its exact spelling in any letter case, never fuzzily; a name shared across kingdoms ("Prunella", "Oenanthe") resolves only when kingdom is supplied with it. Omit the field to browse every genus; a blank or whitespace-only value is rejected rather than dropped.',
+        'Scope the search to a genus, by name — "Quercus", "Parus". Resolved to its backbone key before the search runs, and it is the narrowest of the three, so it is what scopes when kingdom or family is supplied too. Matched by its exact spelling in any letter case, never fuzzily. Use kingdom to distinguish a name shared across kingdoms, such as "Prunella". If an unresolved name has exact candidates, retry with the full scientific name of the intended genus shown in the error, including its authorship. Omit the field to browse every genus; a blank or whitespace-only value is rejected rather than dropped.',
       ),
     isExtinct: z.boolean().optional().describe('Filter to extinct (true) or extant (false) taxa.'),
     datasetKey: z
@@ -298,9 +323,9 @@ export const gbifSearchSpecies = tool('gbif_search_species', {
     {
       reason: 'unresolved_taxon_scope',
       code: JsonRpcErrorCode.NotFound,
-      when: 'kingdom, family, or genus named no GBIF backbone taxon at that rank — a misspelling, a name entered under the wrong rank, or a name shared across kingdoms with no kingdom supplied to separate them.',
+      when: 'kingdom, family, or genus did not resolve to a GBIF backbone taxon at that rank. Causes include a misspelling, the wrong rank, and a family or genus name shared across kingdoms or among several taxa within one kingdom.',
       recovery:
-        'Check the spelling, which must be exact though letter case does not matter, and confirm the name belongs to the rank the field names — gbif_match_species with that name and rank reports what it resolves to. A genus or family name that several kingdoms share needs kingdom supplied alongside it.',
+        'If the error lists a candidate name, retry with its full scientific name including authorship and any year. Supply kingdom if the same genus or family name occurs across kingdoms. Otherwise check the spelling, which must be exact in any letter case, and use gbif_match_species to confirm the name belongs to the requested rank.',
     },
     {
       reason: 'conflicting_taxon_scope',
@@ -400,18 +425,15 @@ export const gbifSearchSpecies = tool('gbif_search_species', {
       requested.length > 1 ? requested.filter((f) => f.field !== 'kingdom') : requested;
 
     const resolved = await Promise.all(
-      toResolve.map(async (f) => ({
-        ...f,
-        match: await service.matchSpecies(
-          {
-            name: f.name,
-            rank: SCOPE_RANKS[f.field],
-            strict: true,
-            ...(f.field !== 'kingdom' && input.kingdom !== undefined && { kingdom: input.kingdom }),
-          },
-          ctx,
-        ),
-      })),
+      toResolve.map(async ({ field, name }) => {
+        const params = {
+          name,
+          rank: SCOPE_RANKS[field],
+          strict: true,
+          ...(field !== 'kingdom' && input.kingdom !== undefined && { kingdom: input.kingdom }),
+        };
+        return { field, params, match: await service.matchSpecies(params, ctx) };
+      }),
     );
 
     /**
@@ -423,16 +445,30 @@ export const gbifSearchSpecies = tool('gbif_search_species', {
      * carries neither a rank nor a key, so both conditions already hold.
      */
     const underKingdom = input.kingdom === undefined ? '' : ` under kingdom "${input.kingdom}"`;
-    const scoped = resolved.map((r) => {
-      const taxonKey = rankKeyOf(r.field, r.match);
-      if (r.match.rank !== SCOPE_RANKS[r.field] || taxonKey === undefined) {
+    const scoped = [];
+    for (const { field, params, match } of resolved) {
+      const taxonKey = rankKeyOf(field, match);
+      if (match.rank !== params.rank || taxonKey === undefined) {
+        // A resolved companion scope still constrains which retries can succeed.
+        const companion = resolved.find(
+          (entry) => entry.field === (field === 'family' ? 'genus' : 'family'),
+        );
+        const familyKey =
+          companion && companion.match.rank === companion.params.rank
+            ? companion.match.familyKey
+            : undefined;
+        const alternatives =
+          field === 'kingdom' ? [] : await service.getScopeAlternatives(params, ctx);
+        const candidates = alternatives
+          ? scopeAlternatives(alternatives, params, familyKey)
+          : ' Exact alternatives could not be checked.';
         throw ctx.fail(
           'unresolved_taxon_scope',
-          `${r.field} "${r.name}" matched no GBIF backbone ${r.field}${r.field === 'kingdom' ? '' : underKingdom}.`,
+          `${field} "${params.name}" matched no GBIF backbone ${field}${field === 'kingdom' ? '' : underKingdom}.${candidates}`,
         );
       }
-      return { ...r, taxonKey };
-    });
+      scoped.push({ field, name: params.name, match, taxonKey });
+    }
 
     /**
      * A family and a genus that both resolve can still name disjoint lineages, and
@@ -526,8 +562,11 @@ export const gbifSearchSpecies = tool('gbif_search_species', {
       // binomials; fall through to scientificName rather than printing Unknown over a
       // name the record does carry. Same three-step fallback as the occurrence tools.
       const name = t.canonicalName ?? t.scientificName ?? 'Unknown';
-      const sci = t.scientificName && t.scientificName !== name ? ` [${t.scientificName}]` : '';
-      lines.push(`\n## ${name}${sci}`);
+      const sci =
+        t.scientificName && t.scientificName !== name
+          ? ` [${escapeMarkdownText(t.scientificName)}]`
+          : '';
+      lines.push(`\n## ${escapeMarkdownText(name)}${sci}`);
       if (t.key != null) lines.push(`**Taxon usage key:** ${t.key}`);
       if (t.datasetKey != null) lines.push(`**Dataset key:** ${t.datasetKey}`);
       if (t.nubKey != null) lines.push(`**Backbone key:** ${t.nubKey}`);
@@ -535,12 +574,12 @@ export const gbifSearchSpecies = tool('gbif_search_species', {
       if (t.taxonomicStatus) lines.push(`**Status:** ${t.taxonomicStatus}`);
       if (t.vernacularName) lines.push(`**Common name:** ${escapeMarkdownText(t.vernacularName)}`);
       const classificationParts: string[] = [];
-      if (t.kingdom) classificationParts.push(`Kingdom: ${t.kingdom}`);
-      if (t.phylum) classificationParts.push(`Phylum: ${t.phylum}`);
-      if (t.class) classificationParts.push(`Class: ${t.class}`);
-      if (t.order) classificationParts.push(`Order: ${t.order}`);
-      if (t.family) classificationParts.push(`Family: ${t.family}`);
-      if (t.genus) classificationParts.push(`Genus: ${t.genus}`);
+      if (t.kingdom) classificationParts.push(`Kingdom: ${escapeMarkdownText(t.kingdom)}`);
+      if (t.phylum) classificationParts.push(`Phylum: ${escapeMarkdownText(t.phylum)}`);
+      if (t.class) classificationParts.push(`Class: ${escapeMarkdownText(t.class)}`);
+      if (t.order) classificationParts.push(`Order: ${escapeMarkdownText(t.order)}`);
+      if (t.family) classificationParts.push(`Family: ${escapeMarkdownText(t.family)}`);
+      if (t.genus) classificationParts.push(`Genus: ${escapeMarkdownText(t.genus)}`);
       if (classificationParts.length > 0)
         lines.push(`**Classification:** ${classificationParts.join(' › ')}`);
       if (t.numOccurrences != null) lines.push(`**Occurrences:** ${t.numOccurrences}`);

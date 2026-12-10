@@ -70,6 +70,83 @@ function population() {
   });
 }
 
+describe('country aliases and record-level IUCN scope', () => {
+  it('keeps country and IUCN notices when a facet page is clamped and truncated', async () => {
+    bodies.push({
+      count: 101,
+      facets: [
+        {
+          field: 'YEAR',
+          counts: Array.from({ length: 101 }, (_, index) => ({
+            name: String(1900 + index),
+            count: 1,
+          })),
+        },
+      ],
+    });
+    const result = await runToolContract(gbifOccurrenceFacets, {
+      country: 'Costa Rica',
+      facet: 'YEAR',
+      facetLimit: 101,
+      iucnRedListCategory: 'NE',
+    });
+    expect(result.structuredContent).toMatchObject({
+      facetLimit: 100,
+      truncated: true,
+      scope: { country: 'CR', iucnRedListCategory: 'NE' },
+    });
+    expect(requests[0]?.searchParams.get('facetLimit')).toBe('101');
+    for (const notice of ['Normalized country to CR', 'synonym can carry NE', 'facetOffset 100']) {
+      expect(result.structuredContent?.notice).toEqual(expect.stringContaining(notice));
+      expect(result.content).toContainEqual({
+        type: 'text',
+        text: expect.stringContaining(notice),
+      });
+    }
+  });
+
+  it.each(calls)(
+    '$name sends and echoes canonical codes after resolving every alias',
+    async ({ run }) => {
+      population();
+      const result = await run({
+        country: ['Romania', 'rOu', 'pt', 'UNITED_KINGDOM', 'ZZ'],
+        publishingCountry: 'aAa',
+      });
+      expect(result.isError).not.toBe(true);
+      const countries = ['RO', 'RO', 'PT', 'GB', 'ZZ'];
+      expect(requests[0]?.searchParams.getAll('country')).toEqual(countries);
+      expect(requests[0]?.searchParams.get('publishingCountry')).toBe('AA');
+      expect(result.structuredContent).toMatchObject({
+        scope: { country: countries, publishingCountry: 'AA' },
+        notice: expect.stringContaining('Normalized publishingCountry to AA'),
+      });
+      expect(result.content).toContainEqual({
+        type: 'text',
+        text: expect.stringContaining('Normalized publishingCountry to AA'),
+      });
+    },
+  );
+
+  it.each(calls)(
+    '$name preserves the scope and explains a category-filtered zero',
+    async ({ run }) => {
+      bodies.push({ count: 0, results: [], facets: [] });
+      const result = await run({ country: 'CR', iucnRedListCategory: 'CR' });
+      expect(requests[0]?.searchParams.get('iucnRedListCategory')).toBe('CR');
+      expect(result.structuredContent).toMatchObject({
+        scope: { country: 'CR', iucnRedListCategory: 'CR' },
+        notice: expect.stringContaining('synonym can carry NE'),
+      });
+      expect(result.structuredContent?.notice).toEqual(expect.stringContaining('Absence records'));
+      expect(result.content).toContainEqual({
+        type: 'text',
+        text: expect.stringContaining('synonym can carry NE'),
+      });
+    },
+  );
+});
+
 describe('existing occurrence behavior', () => {
   it.each(calls)('$name preserves country, verbatim filters and absence scope', async ({ run }) => {
     population();
@@ -2346,7 +2423,7 @@ describe('several values in one filter (#98)', () => {
       const keys = Array.from({ length: 101 }, (_, i) => 2435000 + i);
       for (const [args, reason, field, phrase] of [
         [{ country: [] }, 'invalid_arguments', 'country', 'country'],
-        [{ country: ['ES', 'pt'] }, 'invalid_arguments', 'country', 'uppercase ISO 3166-1 alpha-2'],
+        [{ country: ['ES', 'UK'] }, 'invalid_filter', 'country', 'country[1]'],
         [
           { basisOfRecord: ['PRESERVED_SPECIMEN', 'SPECIMEN'] },
           'invalid_arguments',
@@ -2388,31 +2465,28 @@ describe('several values in one filter (#98)', () => {
       for (const field of ['country', 'basisOfRecord', 'taxonKey', 'checklistTaxonKey'] as const)
         expect(shape[field].description, field).toContain('array');
       const contract = tool.errors?.find((entry) => entry.reason === 'invalid_filter');
-      expect(contract?.when).toContain('checklistTaxonKey member');
+      expect(contract?.when).toContain('checklistTaxonKey array');
     },
   );
 
-  /**
-   * The pattern message is the only guidance a rejected code carries, so each clause
-   * must be true of `/occurrence/search`: for country and publishingCountry alike, `gb`,
-   * `USA`, and `Sweden` (GBIF's own name for the country) answer 200 with zero records,
-   * while `Britain` draws HTTP 400 `Cannot parse Britain into a known Country`.
-   */
-  it.each([gbifSearchOccurrences, gbifCountOccurrences, gbifOccurrenceFacets])(
-    '$name words its country rejections as what GBIF does with each form',
-    (tool) => {
+  it.each(calls)(
+    '$name rejects unrecognized country names locally and names the supported forms',
+    async ({ run }) => {
       for (const field of ['country', 'publishingCountry'] as const) {
-        const parsed = tool.input.safeParse({ facet: 'COUNTRY', [field]: 'Britain' });
-        const message = (parsed.error?.issues ?? [])
-          .filter((issue) => issue.path[0] === field)
-          .map((issue) => issue.message)
-          .join(' ');
-        expect(message).toContain(`${field} must be an uppercase ISO 3166-1 alpha-2 code`);
-        expect(message).not.toMatch(/country names \("Britain"\) match no records/);
-        expect(message).toContain('lowercase ("gb") or alpha-3 ("USA") form');
-        expect(message).toContain('or for its own name for a country ("Sweden")');
-        expect(message).toContain('rejects any other name ("Britain")');
+        const result = await run({ [field]: 'Britain' });
+        expect(result.structuredContent?.error).toMatchObject({
+          message: expect.stringContaining(`${field} "Britain"`),
+          data: {
+            reason: 'invalid_filter',
+            recovery: { hint: expect.stringMatching(/exact titles?, or enum names?/) },
+          },
+        });
+        expect(result.content).toContainEqual({
+          type: 'text',
+          text: expect.stringContaining('alpha-3 code such as ROU'),
+        });
       }
+      expect(requests).toHaveLength(0);
     },
   );
 });

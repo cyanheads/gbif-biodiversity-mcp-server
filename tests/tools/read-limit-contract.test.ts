@@ -220,13 +220,7 @@ describe('read limit contract', () => {
       expect(fetch).toHaveBeenCalledTimes(1);
     },
   );
-  /**
-   * #91 — GBIF refuses a facet page past 1,200,000 on every scope, counting facetOffset
-   * plus the facetLimit sent: the clamped limit and one lookahead bucket. So facetLimit
-   * 101 one page short of the ceiling is sent as 101 and works, and one bucket further
-   * fails before any request whether facetLimit is 100 or the clamped 101.
-   */
-  it('applies the facet limit and its lookahead before checking the facet paging ceiling', async () => {
+  it('accepts a page at the maximum start offset and refuses larger offsets before fetching', async () => {
     const fetch = vi
       .fn()
       .mockImplementation(() =>
@@ -241,30 +235,28 @@ describe('read limit contract', () => {
     const edge = await runToolContract(gbifOccurrenceFacets, {
       ...input,
       facetLimit: 101,
-      facetOffset: 1_199_899,
+      facetOffset: 10_000,
     });
     expect(edge.isError).not.toBe(true);
-    expect(edge.structuredContent).toMatchObject({ facetLimit: 100, facetOffset: 1_199_899 });
+    expect(edge.structuredContent).toMatchObject({ facetLimit: 100, facetOffset: 10_000 });
     expect(fetch).toHaveBeenCalledTimes(1);
     const sent = new URL(fetch.mock.calls[0][0]).searchParams;
     expect(sent.get('facetLimit')).toBe('101');
-    expect(sent.get('facetOffset')).toBe('1199899');
+    expect(sent.get('facetOffset')).toBe('10000');
     for (const facetLimit of [100, 101]) {
       const past = await runToolContract(gbifOccurrenceFacets, {
         ...input,
         facetLimit,
-        facetOffset: 1_199_900,
+        facetOffset: 10_001,
       });
       expect(past.isError).toBe(true);
       expect(past.structuredContent?.error).toMatchObject({
         data: {
           reason: 'pagination_cap_exceeded',
-          recovery: { hint: expect.stringContaining('1,199,999') },
+          recovery: { hint: expect.stringContaining('10,000') },
         },
       });
-      expect(JSON.stringify(past.content)).toContain(
-        'facetOffset + facetLimit (1200000) exceeds 1,199,999',
-      );
+      expect(JSON.stringify(past.content)).toContain('facetOffset 10001 exceeds 10,000');
     }
     expect(fetch).toHaveBeenCalledTimes(1);
   });
@@ -311,6 +303,48 @@ describe('read limit contract', () => {
       if (more) expect(result.structuredContent?.notice).toContain(`facetOffset ${offset + 100}`);
       expect(JSON.stringify(result.content)).toContain('requested 101; applied 100');
     }
+  });
+  it('reaches the final full page without skipping or repeating a bucket', async () => {
+    const fetch = vi.fn(async (address: string) => {
+      const query = new URL(address).searchParams;
+      const offset = Number(query.get('facetOffset'));
+      const limit = Number(query.get('facetLimit'));
+      expect(offset).toBeLessThanOrEqual(10_000);
+      return Response.json({
+        count: 10_101,
+        facets: [
+          {
+            field: 'SPECIES_KEY',
+            counts: Array.from({ length: Math.min(limit, 10_101 - offset) }, (_, index) => ({
+              name: String(offset + index),
+              count: 1,
+            })),
+          },
+        ],
+      });
+    });
+    vi.stubGlobal('fetch', fetch);
+    const seen: string[] = [];
+    for (const [offset, limit, continuation] of [
+      [9_850, 100, 'facetOffset 9950 and facetLimit 50'],
+      [9_950, 50, 'facetOffset 10000 and facetLimit 100'],
+      [10_000, 100, 'no later page can be fetched'],
+    ] as const) {
+      const page = await runToolContract(gbifOccurrenceFacets, {
+        facet: 'SPECIES_KEY',
+        facetLimit: limit,
+        facetOffset: offset,
+      });
+      expect(page.isError).not.toBe(true);
+      expect(page.structuredContent?.notice).toContain(continuation);
+      expect(JSON.stringify(page.content)).toContain(continuation);
+      expect(page.structuredContent?.truncated).toBe(true);
+      const counts = z.array(z.object({ name: z.string() })).parse(page.structuredContent?.counts);
+      expect(counts).toHaveLength(limit);
+      seen.push(...counts.map((bucket) => bucket.name));
+    }
+    expect(seen).toEqual(Array.from({ length: 250 }, (_, index) => String(9_850 + index)));
+    expect(fetch).toHaveBeenCalledTimes(3);
   });
   it('keeps contact totals and count-degradation disclosure with the clamp', async () => {
     vi.stubGlobal(

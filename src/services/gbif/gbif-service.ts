@@ -59,8 +59,16 @@ const RECORD_COUNT_TIMEOUT_MS = 3_000;
  */
 const FACET_LABEL_CONCURRENCY = 8;
 
+/** A diagnostic lookup can spend at most one short attempt behind a strict miss. */
+const SCOPE_DIAGNOSTIC_TIMEOUT_MS = 2_000;
+
 /** Per-request bounds for `getJson` and `getBody`. */
-type RequestOptions = { maxRetries?: number; timeoutMs?: number; deadline?: AbortSignal };
+type RequestOptions = {
+  maxRetries?: number;
+  timeoutMs?: number;
+  deadline?: AbortSignal;
+  occurrenceSearch?: true;
+};
 
 /**
  * How `getFacetLabels` names one kind of bucket key: the path of the record that
@@ -147,13 +155,32 @@ const FACET_LABEL_LOOKUPS = {
  * A 400 is a rejected input value rather than an outage, so it also carries the
  * `invalid_filter` contract reason. Every definition that lets this error reach
  * the caller declares `invalid_filter`, and the framework fills that entry's
- * recovery hint onto the wire.
+ * recovery hint onto the wire. For occurrence searches, an HTML 400 supplies no
+ * usable filter explanation, while HTTP 414 identifies a URI that is too long.
+ * Both include guidance for reducing the query without quoting the request.
  */
-async function gbifHttpError(response: Response): Promise<McpError> {
+async function gbifHttpError(response: Response, occurrenceSearch: boolean): Promise<McpError> {
   const error = await httpErrorFromResponse(response, { service: 'GBIF API' });
   const data: Record<string, unknown> = { ...error.data };
 
   const body = typeof data.body === 'string' ? data.body.trim() : '';
+  const uriTooLong = response.status === 414;
+  const htmlBadRequest =
+    response.status === 400 &&
+    (HTML_RESPONSE.test(body) ||
+      /^text\/html(?:;|$)/i.test(response.headers.get('content-type') ?? ''));
+  if (occurrenceSearch && (uriTooLong || htmlBadRequest)) {
+    const message = uriTooLong
+      ? 'GBIF rejected the occurrence query with HTTP 414 because the URI was too long.'
+      : 'GBIF returned HTTP 400 and did not specify why it rejected the occurrence query.';
+    return new McpError(JsonRpcErrorCode.InvalidParams, message, {
+      ...(uriTooLong ? { status: response.status } : data),
+      reason: 'invalid_filter',
+      recovery: {
+        hint: 'Check the filters and try a shorter query. For geometry, use fewer polygon vertices or less coordinate precision. Use fewer repeated filter values per call when supplying lists.',
+      },
+    });
+  }
   const explanation = body && !HTML_RESPONSE.test(body) ? body : '';
 
   return new McpError(
@@ -207,6 +234,12 @@ export class GbifService {
   private readonly labelPacer = createPacer({
     name: 'gbif-facet-labels',
     maxConcurrent: FACET_LABEL_CONCURRENCY,
+  });
+  private readonly scopeDiagnosticPacer = createPacer({
+    name: 'gbif-scope-diagnostics',
+    maxConcurrent: 4,
+    maxQueueDepth: 0,
+    cooldown: { baseMs: 1_000, maxMs: 3_000 },
   });
 
   constructor(
@@ -295,7 +328,7 @@ export class GbifService {
           signal: controller.signal,
         }).catch(rethrowTransportError);
         if (!response.ok) {
-          throw await gbifHttpError(response);
+          throw await gbifHttpError(response, opts.occurrenceSearch === true);
         }
         const text = await response.text().catch(rethrowTransportError);
         if (HTML_RESPONSE.test(text)) {
@@ -350,6 +383,31 @@ export class GbifService {
     const url = this.buildUrl('/species/match', queryParams);
     ctx.log.debug('Matching species', { name: params.name });
     return this.getJson<RawSpeciesMatch>(url, ctx);
+  }
+
+  /** Best-effort alternatives for an already unresolved strict backbone scope. */
+  async getScopeAlternatives(
+    params: { name: string; rank: string; kingdom?: string },
+    ctx: Context,
+  ): Promise<NonNullable<RawSpeciesMatch['alternatives']> | undefined> {
+    const url = this.buildUrl('/species/match', { ...params, strict: true, verbose: true });
+    try {
+      const result = await this.scopeDiagnosticPacer.run(
+        () =>
+          this.getJson<RawSpeciesMatch>(url, ctx, {
+            maxRetries: 0,
+            timeoutMs: Math.min(this.timeoutMs, SCOPE_DIAGNOSTIC_TIMEOUT_MS),
+          }),
+        { signal: ctx.signal },
+      );
+      ctx.signal.throwIfAborted();
+      return result.alternatives ?? [];
+    } catch (err) {
+      ctx.signal.throwIfAborted();
+      if (!(err instanceof McpError)) throw err;
+      ctx.log.debug('GBIF scope diagnostic unavailable', { code: err.code });
+      return undefined;
+    }
   }
 
   /**
@@ -482,7 +540,7 @@ export class GbifService {
       offset: params.offset,
     });
     ctx.log.debug('Searching occurrences', { taxonKey: params.taxonKey, country: params.country });
-    return this.getJson<RawOccurrenceSearchResponse>(url, ctx);
+    return this.getJson<RawOccurrenceSearchResponse>(url, ctx, { occurrenceSearch: true });
   }
 
   /**
@@ -544,7 +602,7 @@ export class GbifService {
       facetOffset: params.facetOffset,
     });
     ctx.log.debug('Fetching occurrence facets', { facet: params.facet });
-    return this.getJson<RawOccurrenceSearchResponse>(url, ctx);
+    return this.getJson<RawOccurrenceSearchResponse>(url, ctx, { occurrenceSearch: true });
   }
 
   /**

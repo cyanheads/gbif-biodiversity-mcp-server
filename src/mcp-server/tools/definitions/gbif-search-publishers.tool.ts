@@ -7,7 +7,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getGbifService } from '@/services/gbif/gbif-service.js';
 import { clampReadLimit, readLimitSchema } from '../read-limits.js';
-import { firstBlankFilter } from '../utils.js';
+import { escapeMarkdownText, firstBlankFilter } from '../utils.js';
 
 /** Empty-result and pagination-overshoot guidance. */
 function buildNotice(args: {
@@ -182,10 +182,10 @@ export const gbifSearchPublishers = tool('gbif_search_publishers', {
   format: (result) => {
     const lines: string[] = [`**Results:** ${result.publishers.length}`];
     for (const pub of result.publishers) {
-      lines.push(`\n- **${pub.title ?? 'Unknown'}**`);
+      lines.push(`\n- **${escapeMarkdownText(pub.title ?? 'Unknown')}**`);
       if (pub.key) lines.push(`  Key: ${pub.key}`);
       const location: string[] = [];
-      if (pub.city) location.push(pub.city);
+      if (pub.city) location.push(escapeMarkdownText(pub.city));
       if (pub.country) location.push(pub.country);
       if (location.length > 0) lines.push(`  Location: ${location.join(', ')}`);
     }

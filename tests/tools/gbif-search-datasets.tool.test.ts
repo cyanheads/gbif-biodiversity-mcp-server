@@ -61,6 +61,37 @@ describe('gbifSearchDatasets', () => {
     expect(enrichment.notice).toBeUndefined();
   });
 
+  it('preserves a canonical supplemental publishing country without a normalization notice', async () => {
+    mockSearchDatasets.mockResolvedValue({ count: 1, results: [makeDataset()] });
+    const result = await runToolContract(gbifSearchDatasets, { publishingCountry: 'ZZ' });
+    expect(result.structuredContent).toMatchObject({ totalCount: 1 });
+    expect(result.structuredContent?.notice).toBeUndefined();
+    expect(mockSearchDatasets).toHaveBeenCalledWith(
+      expect.objectContaining({ publishingCountry: 'ZZ' }),
+      expect.anything(),
+    );
+  });
+
+  it('sends the resolved publisher code and explains normalization alongside empty-page guidance', async () => {
+    mockSearchDatasets.mockResolvedValue({ count: 2, offset: 20, results: [] });
+    const result = await runToolContract(gbifSearchDatasets, {
+      publishingCountry: 'Romania',
+      offset: 20,
+    });
+    expect(mockSearchDatasets).toHaveBeenCalledWith(
+      expect.objectContaining({ publishingCountry: 'RO' }),
+      expect.anything(),
+    );
+    expect(result.structuredContent?.notice).toEqual(
+      expect.stringContaining('Normalized publishingCountry to RO'),
+    );
+    expect(result.structuredContent?.notice).toEqual(expect.stringContaining('Offset 20'));
+    expect(result.content).toContainEqual({
+      type: 'text',
+      text: expect.stringContaining('Normalized publishingCountry to RO'),
+    });
+  });
+
   /**
    * Pins the whole row as it stands before the publishing-organization fields
    * arrive: a record GBIF returns without them must project to exactly this,
@@ -318,47 +349,26 @@ describe('gbifSearchDatasets', () => {
     );
   });
 
-  /**
-   * #51 — `/dataset/search` carries the same silent-zero hole as
-   * `/occurrence/search`: it parses the code, then matches the verbatim stored
-   * one. `GB` returns 2,416 datasets while `gb`, `Gb`, `gB`, `gbr`, `GBR`, and
-   * `USA` each return 0, with nothing in the response marking the filter as
-   * malformed. `AA`, `XK`, `XZ`, and `ZZ` stay out of this list — GBIF assigns
-   * all four (`/enumeration/basic/Country` carries them alongside the 249
-   * officially assigned ISO codes) and `ZZ` has 148 real datasets, so a zero
-   * there is an empty bucket.
-   */
-  it('rejects publishingCountry forms GBIF would answer with a silent zero', () => {
-    for (const bad of ['gb', 'Gb', 'gB', 'gbr', 'GBR', 'USA', 'gb ']) {
-      expect(() => gbifSearchDatasets.input.parse({ publishingCountry: bad })).toThrow();
-    }
-    expect(() => gbifSearchDatasets.input.parse({ publishingCountry: 'GB' })).not.toThrow();
-    expect(() => gbifSearchDatasets.input.parse({ publishingCountry: 'ZZ' })).not.toThrow();
-  });
-
-  /**
-   * The empty string is the worse half: the handler's `?.trim()` guard dropped it
-   * from the query, so a caller who believed they had filtered by publisher
-   * country got all 123,527 indexed datasets back.
-   */
-  it('rejects an empty publishingCountry rather than dropping it into an unfiltered search', () => {
-    expect(() => gbifSearchDatasets.input.parse({ publishingCountry: '' })).toThrow();
-  });
-
-  /**
-   * The rejection message is the only guidance a caller gets here, so each clause must
-   * be true of `/dataset/search`. `gb` and `GBR` answer 0 datasets, but a country name
-   * is no silent zero: "Britain" draws HTTP 400 `Cannot parse Britain into a known
-   * Country`, and "Sweden" returns the same 217 datasets as "SE".
-   */
-  it('words the publishingCountry rejection as what /dataset/search does with each form', () => {
-    const parsed = gbifSearchDatasets.input.safeParse({ publishingCountry: 'Sweden' });
-    expect(parsed.success).toBe(false);
-    const message = parsed.error?.issues.map((i) => i.message).join(' ') ?? '';
-    expect(message).toContain('uppercase ISO 3166-1 alpha-2');
-    expect(message).not.toMatch(/country names \("Britain"\) match no datasets/);
-    for (const text of ['"gb"', '"GBR"', '"Britain"', '"Sweden"']) expect(message).toContain(text);
-  });
+  it.each(['XX', 'Britain', '840', '', ' '])(
+    'rejects an unresolved publishingCountry %j without sending it to GBIF',
+    async (publishingCountry) => {
+      const result = await runToolContract(gbifSearchDatasets, { publishingCountry });
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          message: expect.stringContaining('publishingCountry'),
+          data: {
+            reason: 'invalid_filter',
+            recovery: { hint: expect.stringContaining('exact title, or enum name') },
+          },
+        },
+      });
+      expect(result.content).toContainEqual({
+        type: 'text',
+        text: expect.stringContaining('alpha-3 code such as ROU'),
+      });
+      expect(mockSearchDatasets).not.toHaveBeenCalled();
+    },
+  );
 
   /**
    * #52 — `/dataset/search` carries two organization filters for two different

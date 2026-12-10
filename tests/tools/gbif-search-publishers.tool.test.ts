@@ -23,6 +23,21 @@ describe('gbifSearchPublishers', () => {
     vi.mocked(getGbifService).mockReturnValue({ searchPublishers: mockSearchPublishers } as never);
   });
 
+  it('renders literal registry titles and cities while preserving the structured values', async () => {
+    mockSearchPublishers.mockResolvedValue({
+      results: [{ title: 'Museum *collection*', city: 'A &amp; B', country: 'GB' }],
+      count: 1,
+    });
+    const result = await runToolContract(gbifSearchPublishers, {});
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      publishers: [{ title: 'Museum *collection*', city: 'A &amp; B', country: 'GB' }],
+    });
+    const text = JSON.stringify(result.content);
+    expect(text).toContain('**Museum &#42;collection&#42;**');
+    expect(text).toContain('Location: A &#38;amp; B, GB');
+  });
+
   it('returns publishers and enrichment with pagination metadata', async () => {
     mockSearchPublishers.mockResolvedValue({
       results: [

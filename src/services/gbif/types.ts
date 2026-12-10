@@ -88,6 +88,8 @@ export type RawSpeciesMatch = {
   familyKey?: number;
   genusKey?: number;
   speciesKey?: number;
+  /** Other matches and their diagnostics, present when the v1 request asks for verbose output. */
+  alternatives?: Omit<RawSpeciesMatch, 'alternatives'>[];
 };
 
 /** One name usage in a `/v2/species/match` answer. Keys are strings in every checklist. */

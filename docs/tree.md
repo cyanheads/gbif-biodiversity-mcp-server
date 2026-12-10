@@ -1,6 +1,6 @@
 # gbif-biodiversity-mcp-server - Directory Structure
 
-Generated on: 2026-11-01 07:15:29
+Generated on: 2026-12-10 14:09:21
 
 ```text
 gbif-biodiversity-mcp-server/
@@ -172,6 +172,7 @@ gbif-biodiversity-mcp-server/
 │   │       │   ├── gbif-search-occurrences.tool.ts
 │   │       │   ├── gbif-search-publishers.tool.ts
 │   │       │   └── gbif-search-species.tool.ts
+│   │       ├── country-filters.ts
 │   │       ├── read-limits.ts
 │   │       └── utils.ts
 │   ├── services/
@@ -191,7 +192,8 @@ gbif-biodiversity-mcp-server/
 │   ├── scripts/
 │   │   └── clean-mcpb.test.ts
 │   ├── services/
-│   │   └── gbif-service.test.ts
+│   │   ├── gbif-service.test.ts
+│   │   └── occurrence-http-errors.test.ts
 │   ├── tools/
 │   │   ├── annotations.test.ts
 │   │   ├── dataset-metadata-contract.test.ts

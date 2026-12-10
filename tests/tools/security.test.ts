@@ -3,7 +3,7 @@
  * @module tests/tools/security.test
  */
 
-import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { gbifCountOccurrences } from '@/mcp-server/tools/definitions/gbif-count-occurrences.tool.js';
 import { gbifGetDataset } from '@/mcp-server/tools/definitions/gbif-get-dataset.tool.js';
@@ -426,22 +426,9 @@ describe('Closed-vocabulary occurrence filters reject before the handler runs', 
   }
 });
 
-/**
- * #49, #50, #51 — `country` and `publishingCountry` draw on the same closed ISO
- * 3166-1 alpha-2 vocabulary, and GBIF splits its rejections the same way on the
- * two routes that match the verbatim stored code, `/occurrence/search` and
- * `/dataset/search`: an unparseable code answers HTTP 400 while a form that
- * parses but is not stored verbatim — lowercase, mixed case, alpha-3 — answers
- * 200 with zero rows. The silent half is the dangerous one, so every such schema
- * carries a `^[A-Z]{2}$` pattern and every non-code string fails before the
- * handler runs. `stateProvince` is deliberately absent from this suite — GBIF
- * stores whatever each dataset recorded, so there is no vocabulary for a pattern
- * to check. Its two guards live elsewhere: a blank value fails in the handler
- * (the blank-filter suite above) and an unmatched one draws the empty-result
- * notice.
- */
-describe('country codes reject non-code strings before the handler runs', () => {
-  const patternInputs = [
+/** Country strings are resolved against GBIF's vocabulary before a request is built. */
+describe('country filters reject unknown values before calling GBIF', () => {
+  const countryInputs = [
     {
       name: 'gbif_search_occurrences',
       def: gbifSearchOccurrences,
@@ -468,56 +455,37 @@ describe('country codes reject non-code strings before the handler runs', () => 
     },
   ] as const;
 
-  /**
-   * Forms the pattern rejects, grouped by what each would otherwise do. `gb`,
-   * `Us`, `uS`, `USA`, `GBR`, and `gb ` are the silent class — 200 with zero rows
-   * on both routes. `G` draws an upstream 400. ` GB` is trimmed upstream and would
-   * answer correctly; it is rejected on shape, so the schema states one accepted
-   * form rather than one form plus whatever GBIF happens to tolerate. The empty
-   * string is the worst of them — the handler guard used to drop it, turning a
-   * filtered query into an unfiltered one. `AA`, `XK`, `XZ`, and `ZZ` are
-   * deliberately absent — GBIF carries them in its own country vocabulary
-   * (`/enumeration/basic/Country` lists all four alongside the 249 officially
-   * assigned ISO codes), so a zero there is an empty bucket, not a malformed
-   * filter.
-   */
-  const NON_CANONICAL_FORMS = ['gb', 'Us', 'uS', 'USA', 'GBR', 'gb ', ' GB', 'G', ''];
-
-  for (const { name, def, extra, fields } of patternInputs) {
+  for (const { name, def, extra, fields } of countryInputs) {
     for (const field of fields) {
-      for (const injection of INJECTION_STRINGS) {
-        it(`${name}.${field} rejects "${injection.slice(0, 24)}"`, () => {
-          expect(() => def.input.parse({ ...extra, [field]: injection })).toThrow();
+      for (const value of [
+        ...INJECTION_STRINGS,
+        'Britain',
+        'UK',
+        '840',
+        'XX',
+        'gb ',
+        ' GB',
+        'G',
+        '',
+      ]) {
+        it(`${name}.${field} rejects ${JSON.stringify(value)} locally`, async () => {
+          vi.mocked(getGbifService).mockClear();
+          const result = await runToolContract(def, { ...extra, [field]: value });
+          expect(result.structuredContent).toMatchObject({
+            error: {
+              message: expect.stringContaining(field),
+              data: { reason: 'invalid_filter' },
+            },
+          });
+          expect(getGbifService).not.toHaveBeenCalled();
         });
       }
 
-      for (const form of NON_CANONICAL_FORMS) {
-        it(`${name}.${field} rejects the non-canonical form "${form}"`, () => {
-          expect(() => def.input.parse({ ...extra, [field]: form })).toThrow();
-        });
-      }
-
-      /**
-       * Declared, not stripped — without this an undeclared key would satisfy every
-       * rejection assertion above on a tool that never had the filter at all.
-       */
-      it(`${name} declares ${field} and keeps a valid code`, () => {
-        const parsed = def.input.parse({ ...extra, [field]: 'US' }) as Record<string, unknown>;
-        expect(parsed[field]).toBe('US');
-      });
-
-      /**
-       * A pattern rejection is thrown by the SDK before the handler runs, so the
-       * declared `invalid_filter` recovery hint cannot fire for it — the schema's
-       * own message is the only guidance the caller gets, and a bare "Invalid
-       * string" would not name the accepted form.
-       */
-      it(`${name}.${field} names the accepted form in the rejection message`, () => {
-        const result = def.input.safeParse({ ...extra, [field]: 'gb' });
-        expect(result.success).toBe(false);
-        const messages = result.error?.issues.map((i) => i.message).join(' ') ?? '';
-        expect(messages).toContain(field);
-        expect(messages).toMatch(/uppercase ISO 3166-1 alpha-2/);
+      it(`${name} declares ${field} and admits exact GBIF aliases for lookup`, () => {
+        for (const value of ['US', 'gb', 'GBR', 'Romania', 'AA', 'XK', 'XZ', 'ZZ']) {
+          const parsed = def.input.parse({ ...extra, [field]: value }) as Record<string, unknown>;
+          expect(parsed[field]).toBe(value);
+        }
       });
     }
   }
@@ -527,9 +495,7 @@ describe('country codes reject non-code strings before the handler runs', () => 
  * #50, #51 — the registry route behind `gbif_search_publishers` is `/organization`,
  * which resolves the *parsed* country rather than matching the stored string: `gb`,
  * `gbr`, and `GBR` each return the same 223 organizations as `GB`, and `USA` the
- * same 499 as `US`. There is no silent zero to close, so the pattern every other
- * country field in this server carries would only reject values that answer
- * correctly. Pinned so a later consistency pass does not apply it here by symmetry.
+ * same 499 as `US`. There is no silent zero to close, so this tool continues to defer country resolution to GBIF.
  */
 describe('gbif_search_publishers.country stays unconstrained', () => {
   for (const form of ['gb', 'GBR', 'gbr', 'Gb']) {

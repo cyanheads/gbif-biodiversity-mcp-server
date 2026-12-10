@@ -7,6 +7,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { getGbifService } from '@/services/gbif/gbif-service.js';
 import { clampReadLimit, readLimitSchema } from '../read-limits.js';
+import { escapeMarkdownText } from '../utils.js';
 
 /** Pagination guidance when end of records is reached. */
 function buildNotice(args: {
@@ -206,14 +207,17 @@ export const gbifGetSpeciesChildren = tool('gbif_get_species_children', {
       // name the record does carry. Same three-step fallback as the occurrence tools.
       const name = child.canonicalName ?? child.scientificName ?? 'Unknown';
       const sci =
-        child.scientificName && child.scientificName !== name ? ` [${child.scientificName}]` : '';
-      lines.push(`\n- **${name}**${sci}`);
+        child.scientificName && child.scientificName !== name
+          ? ` [${escapeMarkdownText(child.scientificName)}]`
+          : '';
+      lines.push(`\n- **${escapeMarkdownText(name)}**${sci}`);
       if (child.key != null) lines.push(`  Taxon usage key: ${child.key}`);
       if (child.datasetKey != null) lines.push(`  Dataset key: ${child.datasetKey}`);
       if (child.nubKey != null) lines.push(`  Backbone key: ${child.nubKey}`);
       if (child.rank) lines.push(`  Rank: ${child.rank}`);
       if (child.taxonomicStatus) lines.push(`  Status: ${child.taxonomicStatus}`);
-      if (child.vernacularName) lines.push(`  Common name: ${child.vernacularName}`);
+      if (child.vernacularName)
+        lines.push(`  Common name: ${escapeMarkdownText(child.vernacularName)}`);
       if (child.numOccurrences != null) lines.push(`  Occurrences: ${child.numOccurrences}`);
       if (child.numDescendants != null) lines.push(`  Descendants: ${child.numDescendants}`);
     }

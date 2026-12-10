@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { gbifDatasetResource } from '@/mcp-server/resources/definitions/gbif-dataset.resource.js';
 import { gbifGetDataset } from '@/mcp-server/tools/definitions/gbif-get-dataset.tool.js';
 import { gbifGetSpecies } from '@/mcp-server/tools/definitions/gbif-get-species.tool.js';
+import { gbifSearchSpecies } from '@/mcp-server/tools/definitions/gbif-search-species.tool.js';
 import { GbifService, initGbifService } from '@/services/gbif/gbif-service.js';
 import type { OccurrenceFilters } from '@/services/gbif/types.js';
 import { callWorker } from '../helpers/worker-request.js';
@@ -69,6 +70,19 @@ describe('GbifService request headers', () => {
     expect(sentHeaders()['User-Agent']).toBe(
       `gbif-biodiversity-mcp-server/${TEST_VERSION} (+${REPOSITORY_URL})`,
     );
+  });
+
+  it('leaves verbose off ordinary Backbone matches', async () => {
+    await makeService().matchSpecies(
+      { name: 'Quercus', rank: 'GENUS', strict: true },
+      createMockContext(),
+    );
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const url = new URL(String(fetchMock.mock.calls[0]?.[0]));
+    expect(url.pathname).toBe('/v1/species/match');
+    expect(url.searchParams.get('strict')).toBe('true');
+    expect(url.searchParams.has('verbose')).toBe(false);
   });
 
   it('takes the version from config rather than a literal in src', async () => {
@@ -529,6 +543,246 @@ describe('GbifService request deadline', () => {
       ),
     ).rejects.toBe(reason);
     expect(aborted).toBe(true);
+  });
+});
+
+describe('GBIF Backbone scope recovery', () => {
+  const plantMatch = { rank: 'KINGDOM', kingdom: 'Plantae', matchType: 'HIGHERRANK' };
+
+  beforeEach(() => {
+    initGbifService(appConfig, storage, { baseUrl: 'https://api.gbif.org/v1', timeoutMs: 1_000 });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    ['genus', 'GENUS', 'Mertensia', 'Mertensia Thunberg ex Roth, 1806', 2925959, 2663416],
+    ['family', 'FAMILY', 'Compositae', 'Compositae Giseke', 6070956, 3065],
+  ] as const)(
+    'reports exact %s alternatives for an unresolved scope and accepts the authored retry',
+    async (field, rank, canonicalName, scientificName, usageKey, acceptedRankKey) => {
+      const candidate = {
+        canonicalName,
+        scientificName,
+        usageKey,
+        rank,
+        matchType: 'EXACT',
+        kingdom: 'Plantae',
+        status: 'SYNONYM',
+      };
+      const fetch = vi.fn<(url: string) => Promise<Response>>();
+      fetch
+        .mockResolvedValueOnce(Response.json(plantMatch))
+        .mockResolvedValueOnce(
+          Response.json({
+            ...plantMatch,
+            alternatives: [
+              candidate,
+              { ...candidate, scientificName: 'Wrong kingdom', kingdom: 'Animalia' },
+              { ...candidate, scientificName: 'Wrong rank', rank: 'SPECIES' },
+              { ...candidate, scientificName: 'Fuzzy alternative', matchType: 'FUZZY' },
+              { ...candidate, scientificName: 'Different name', canonicalName: 'Different name' },
+              { ...candidate, scientificName: 'Unverified kingdom', kingdom: undefined },
+            ],
+          }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            ...candidate,
+            [`${field}Key`]: acceptedRankKey,
+            [field]: field === 'genus' ? 'Champia' : 'Asteraceae',
+          }),
+        )
+        .mockResolvedValueOnce(Response.json({ count: 1, results: [{ key: 113 }] }));
+      vi.stubGlobal('fetch', fetch);
+
+      const result = await runToolContract(gbifSearchSpecies, {
+        [field]: canonicalName.toUpperCase(),
+        kingdom: 'plantae',
+      });
+      expect(result.isError).toBe(true);
+      const error = result.structuredContent?.error;
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.NotFound,
+        message: expect.stringContaining(scientificName),
+        data: {
+          reason: 'unresolved_taxon_scope',
+          recovery: { hint: expect.stringContaining('full scientific name') },
+        },
+      });
+      for (const surface of [JSON.stringify(error), JSON.stringify(result.content)]) {
+        for (const value of [scientificName, 'Plantae', String(usageKey), 'SYNONYM'])
+          expect(surface).toContain(value);
+        expect(surface).not.toMatch(
+          /Wrong kingdom|Wrong rank|Fuzzy alternative|Different name|Unverified kingdom/,
+        );
+      }
+      const urls = fetch.mock.calls.map(([url]) => new URL(url));
+      expect(urls.map((url) => url.pathname)).toEqual(['/v1/species/match', '/v1/species/match']);
+      expect(urls.map((url) => url.searchParams.get('verbose'))).toEqual([null, 'true']);
+      expect(urls[1]?.searchParams.get('rank')).toBe(rank);
+      expect(urls[1]?.searchParams.get('kingdom')).toBe('plantae');
+      expect(urls[1]?.searchParams.get('strict')).toBe('true');
+
+      const retry = await runToolContract(gbifSearchSpecies, {
+        [field]: scientificName,
+        kingdom: 'plantae',
+      });
+      expect(retry.isError).not.toBe(true);
+      expect(retry.structuredContent).toMatchObject({ taxa: [{ key: 113 }] });
+      expect(JSON.stringify(retry.content)).toContain(`(key ${acceptedRankKey})`);
+      expect(fetch).toHaveBeenCalledTimes(4);
+      expect(new URL(fetch.mock.calls[2]?.[0] ?? '').searchParams.has('verbose')).toBe(false);
+      expect(new URL(fetch.mock.calls[3]?.[0] ?? '').searchParams.get('higherTaxonKey')).toBe(
+        String(acceptedRankKey),
+      );
+    },
+  );
+
+  it('retains ordinary recovery when no exact ranked alternative exists', async () => {
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ matchType: 'NONE' }))
+      .mockResolvedValueOnce(Response.json({ matchType: 'NONE' }));
+    vi.stubGlobal('fetch', fetch);
+
+    const result = await runToolContract(gbifSearchSpecies, { genus: 'Quercuss' });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent?.error).toMatchObject({
+      message: 'genus "Quercuss" matched no GBIF backbone genus.',
+      data: { reason: 'unresolved_taxon_scope' },
+    });
+    expect(JSON.stringify(result.content)).toMatch(/check the spelling/i);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('reports missing candidate metadata as unknown', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(Response.json(plantMatch))
+        .mockResolvedValueOnce(
+          Response.json({
+            ...plantMatch,
+            alternatives: [
+              {
+                canonicalName: 'Hackelia',
+                scientificName: 'Hackelia Opiz',
+                rank: 'GENUS',
+                matchType: 'EXACT',
+              },
+            ],
+          }),
+        ),
+    );
+
+    const result = await runToolContract(gbifSearchSpecies, { genus: 'Hackelia' });
+    const candidate =
+      'Hackelia Opiz (kingdom: unknown, status: unknown, backbone usage key: unknown)';
+    expect(result.structuredContent?.error).toMatchObject({
+      message: expect.stringContaining(candidate),
+      data: { reason: 'unresolved_taxon_scope' },
+    });
+    expect(JSON.stringify(result.content)).toContain(candidate);
+  });
+
+  it('preserves the strict miss when the verbose lookup is rejected', async () => {
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json(plantMatch))
+      .mockResolvedValueOnce(new Response('Invalid parameter', { status: 400 }));
+    vi.stubGlobal('fetch', fetch);
+
+    const result = await runToolContract(gbifSearchSpecies, { genus: 'Hackelia' });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent?.error).toMatchObject({
+      message: expect.stringContaining('Exact alternatives could not be checked.'),
+      data: { reason: 'unresolved_taxon_scope' },
+    });
+    expect(JSON.stringify(result.content)).toContain('Exact alternatives could not be checked.');
+    expect(JSON.stringify(result.content)).not.toContain('Invalid parameter');
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('offers only genus alternatives compatible with the existing family scope', async () => {
+    const exactGenus = {
+      matchType: 'EXACT',
+      rank: 'GENUS',
+      canonicalName: 'Hackelia',
+      scientificName: 'Hackelia Opiz ex Berchtold',
+      familyKey: 2498,
+      usageKey: 7943578,
+    };
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ rank: 'FAMILY', familyKey: 2498 }))
+      .mockResolvedValueOnce(Response.json(plantMatch))
+      .mockResolvedValueOnce(
+        Response.json({
+          ...plantMatch,
+          alternatives: [
+            exactGenus,
+            { ...exactGenus, scientificName: 'Hackelia Vasey', familyKey: 3073 },
+            { ...exactGenus, scientificName: undefined, usageKey: 2925917 },
+            { ...exactGenus, scientificName: undefined, usageKey: undefined },
+          ],
+        }),
+      );
+    vi.stubGlobal('fetch', fetch);
+
+    const result = await runToolContract(gbifSearchSpecies, {
+      genus: 'Hackelia',
+      family: 'Boraginaceae',
+    });
+    expect(result.structuredContent?.error).toMatchObject({
+      data: { reason: 'unresolved_taxon_scope' },
+    });
+    for (const surface of [
+      result.structuredContent?.error?.message,
+      JSON.stringify(result.content),
+    ]) {
+      expect(surface).toContain('Hackelia Opiz ex Berchtold');
+      expect(surface).not.toContain('Hackelia Vasey');
+      expect(surface).toMatch(/Unknown scientific name; look up the usage key with gbif.*2925917/);
+      expect(surface).not.toContain('backbone usage key: unknown');
+    }
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it('sheds additional diagnostics while four are in flight without delaying strict misses', async () => {
+    const allStarted = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<void>();
+    let started = 0;
+    const fetch = vi.fn(async (url: string) => {
+      if (new URL(url).searchParams.has('verbose')) {
+        started += 1;
+        if (started === 4) allStarted.resolve();
+        await reply.promise;
+      }
+      return Response.json({ matchType: 'NONE' });
+    });
+    vi.stubGlobal('fetch', fetch);
+
+    const inFlight = Array.from({ length: 4 }, () =>
+      runToolContract(gbifSearchSpecies, { genus: 'Hackelia' }),
+    );
+    await allStarted.promise;
+    try {
+      const shed = await runToolContract(gbifSearchSpecies, { genus: 'Mertensia' });
+      expect(shed.structuredContent?.error).toMatchObject({
+        message: expect.stringContaining('Exact alternatives could not be checked.'),
+        data: { reason: 'unresolved_taxon_scope' },
+      });
+      expect(JSON.stringify(shed.content)).toContain('Exact alternatives could not be checked.');
+      expect(started).toBe(4);
+    } finally {
+      reply.resolve();
+      await Promise.all(inFlight);
+    }
+    expect(fetch).toHaveBeenCalledTimes(9);
   });
 });
 

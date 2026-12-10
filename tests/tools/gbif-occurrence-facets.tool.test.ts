@@ -28,6 +28,42 @@ describe('gbifOccurrenceFacets', () => {
     } as never);
   });
 
+  it.each([
+    ['RECORDED_BY', 'recordedBy', '* 3', '&#42; 3'],
+    ['INSTITUTION_CODE', 'institutionCode', 'a_b', 'a&#95;b'],
+    ['STATE_PROVINCE', 'stateProvince', 'A &amp; B', 'A &#38;amp; B'],
+  ])(
+    'renders literal %s buckets and reapplies their raw values',
+    async (facet, filter, name, markdown) => {
+      mockGetOccurrenceFacets.mockResolvedValue({
+        count: 4,
+        facets: [{ field: facet, counts: [{ name, count: 4 }] }],
+      });
+      const result = await runToolContract(gbifOccurrenceFacets, { facet });
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({ counts: [{ name, count: 4 }] });
+      expect(JSON.stringify(result.content)).toContain(`- **${markdown}**: 4 (100.0% of total)`);
+
+      const counts = gbifOccurrenceFacets.output.parse(result.structuredContent).counts;
+      await runToolContract(gbifOccurrenceFacets, { facet, [filter]: counts[0]?.name });
+      expect(mockGetOccurrenceFacets).toHaveBeenLastCalledWith(
+        expect.objectContaining({ [filter]: name }),
+        expect.anything(),
+      );
+    },
+  );
+
+  it('keeps a GADM key verbatim while escaping its label', () => {
+    const content = gbifOccurrenceFacets.format?.({
+      facet: 'GADM_LEVEL_1_GID',
+      totalOccurrences: 4,
+      counts: [{ name: 'ESP.1_1', label: 'A *region* &amp; B', count: 4 }],
+    });
+    expect(JSON.stringify(content)).toContain(
+      '- **ESP.1_1** — A &#42;region&#42; &#38;amp; B: 4 (100.0% of total)',
+    );
+  });
+
   it('returns facet counts ranked by count and enriches facetLimit', async () => {
     mockGetOccurrenceFacets.mockResolvedValue({
       count: 5000000,
@@ -78,6 +114,61 @@ describe('gbifOccurrenceFacets', () => {
     const enrichment = getEnrichment(ctx);
     expect(enrichment.notice).toBeDefined();
     expect(enrichment.notice).toContain('No facet values returned');
+  });
+
+  it('preserves canonical country array members and publisher codes in the scope and request', async () => {
+    mockGetOccurrenceFacets.mockResolvedValue({ count: 0, facets: [] });
+    const r = await runToolContract(gbifOccurrenceFacets, {
+      facet: 'COUNTRY',
+      country: ['AA', 'XK', 'XZ', 'ZZ'],
+      publishingCountry: 'ZZ',
+    });
+    expect(r.isError).not.toBe(true);
+    expect(mockGetOccurrenceFacets).toHaveBeenCalledWith(
+      expect.objectContaining({ country: ['AA', 'XK', 'XZ', 'ZZ'], publishingCountry: 'ZZ' }),
+      expect.anything(),
+    );
+    expect(r.structuredContent).toMatchObject({
+      scope: { country: ['AA', 'XK', 'XZ', 'ZZ'], publishingCountry: 'ZZ' },
+      notice: expect.not.stringContaining('Normalized'),
+    });
+  });
+
+  it('describes IUCN category scope even on an empty facet page', async () => {
+    mockGetOccurrenceFacets.mockResolvedValue({ count: 250, facets: [] });
+    const r = await runToolContract(gbifOccurrenceFacets, {
+      facet: 'SPECIES_KEY',
+      iucnRedListCategory: 'CR',
+      facetOffset: 90,
+    });
+    const notice = r.structuredContent?.notice;
+    expect(notice).toEqual(expect.stringContaining('synonym'));
+    expect(notice).toEqual(expect.stringContaining('facetOffset 90'));
+    expect(r.content).toContainEqual({ type: 'text', text: expect.stringContaining('synonym') });
+  });
+
+  it('normalizes each country and echoes effective codes with both response surfaces', async () => {
+    mockGetOccurrenceFacets.mockResolvedValue({ count: 0, facets: [] });
+    const r = await runToolContract(gbifOccurrenceFacets, {
+      facet: 'COUNTRY',
+      country: ['Romania', 'ESP', 'pt', 'ZZ'],
+      publishingCountry: 'romania',
+    });
+    expect(r.isError).not.toBe(true);
+    const effective = { country: ['RO', 'ES', 'PT', 'ZZ'], publishingCountry: 'RO' };
+    expect(mockGetOccurrenceFacets).toHaveBeenCalledWith(
+      expect.objectContaining(effective),
+      expect.anything(),
+    );
+    const notice = r.structuredContent?.notice;
+    expect(r.structuredContent).toMatchObject({ scope: effective });
+    expect(notice).toEqual(expect.stringContaining('Normalized country'));
+    for (const code of ['RO', 'ES', 'PT']) expect(notice).toEqual(expect.stringContaining(code));
+    expect(notice).toEqual(expect.stringContaining('Normalized publishingCountry'));
+    expect(r.content).toContainEqual({
+      type: 'text',
+      text: expect.stringContaining('Normalized publishingCountry to RO'),
+    });
   });
 
   it('case-insensitive facet field matching', async () => {
@@ -430,36 +521,36 @@ describe('gbifOccurrenceFacets', () => {
     expect(sent).not.toHaveProperty('geometry');
   });
 
-  /** A lowercase or alpha-3 code aggregates zero upstream rather than erroring. */
-  it('rejects publishingCountry forms GBIF would answer with a silent zero', () => {
-    for (const bad of ['us', 'USA', 'United States', 'U', 'GBR', '']) {
-      expect(() =>
-        gbifOccurrenceFacets.input.parse({ facet: 'COUNTRY', publishingCountry: bad }),
-      ).toThrow();
-    }
-    expect(() =>
-      gbifOccurrenceFacets.input.parse({ facet: 'COUNTRY', publishingCountry: 'US' }),
-    ).not.toThrow();
+  it.each([
+    [{ publishingCountry: '840' }, 'publishingCountry'],
+    [{ country: 'Britain' }, 'country'],
+    [{ country: ['GB', 'UK'] }, 'country[1]'],
+    [{ country: ['GB', ''] }, 'country[1]'],
+  ])('rejects an unresolved country in %j locally', async (filters, field) => {
+    const r = await runToolContract(gbifOccurrenceFacets, { facet: 'COUNTRY', ...filters });
+    expect(r.structuredContent).toMatchObject({
+      error: {
+        message: expect.stringContaining(field),
+        data: { reason: 'invalid_filter', recovery: { hint: expect.stringContaining('GBIF') } },
+      },
+    });
+    expect(r.content).toContainEqual({
+      type: 'text',
+      text: expect.stringContaining('invalid_filter'),
+    });
+    expect(mockGetOccurrenceFacets).not.toHaveBeenCalled();
   });
 
-  /**
-   * #50 — a scope filter that silently matches nothing makes every bucket wrong at
-   * once. Against taxonKey=212 + occurrenceStatus=PRESENT, `GB` scopes 60,290,950
-   * records while `gb`, `Us`, `USA`, and `gb ` each scope none, and an empty string
-   * was dropped by the handler into an unscoped aggregation. `Britain` and ` GB`
-   * are in the list on shape rather than silence — the first draws an upstream
-   * 400, the second is trimmed upstream and answers correctly — so the schema
-   * states one accepted form rather than one form plus whatever GBIF happens to
-   * tolerate.
-   */
-  it('rejects country forms outside the canonical uppercase alpha-2 shape', () => {
-    for (const bad of ['gb', 'Us', 'uS', 'USA', 'GBR', 'Britain', 'gb ', ' GB', '']) {
-      expect(() => gbifOccurrenceFacets.input.parse({ facet: 'COUNTRY', country: bad })).toThrow();
-    }
-    expect(() =>
-      gbifOccurrenceFacets.input.parse({ facet: 'COUNTRY', country: 'GB' }),
-    ).not.toThrow();
-  });
+  it.each([[[]], [['GB', 1]]])(
+    'rejects a structurally invalid country filter %j',
+    async (country) => {
+      const r = await runToolContract(gbifOccurrenceFacets, { facet: 'COUNTRY', country });
+      expect(r.structuredContent).toMatchObject({
+        error: { data: { reason: 'invalid_arguments' } },
+      });
+      expect(mockGetOccurrenceFacets).not.toHaveBeenCalled();
+    },
+  );
 
   /**
    * The empty-facet notice alone says the scope may match nothing — which is true but
@@ -684,23 +775,18 @@ describe('gbifOccurrenceFacets', () => {
     expect(enrichment.notice).toContain('No facet values returned');
   });
 
-  /**
-   * The 500,001-edge mapping reads only an McpError; anything else the facet request
-   * rejects with — the caller's cancellation, a programming error — reaches the caller
-   * as that same object, even on a page reaching past the edge.
-   */
   it.each([
     {
       kind: 'a caller cancellation',
       reason: new DOMException('The operation was aborted.', 'AbortError'),
     },
     { kind: 'a plain Error', reason: new Error('facet request failed') },
-  ])('rethrows $kind from the facet request untouched past the edge', async ({ reason }) => {
+  ])('rethrows $kind from the facet request at the offset limit', async ({ reason }) => {
     mockGetOccurrenceFacets.mockRejectedValueOnce(reason);
     const ctx = createMockContext({ errors: gbifOccurrenceFacets.errors });
     const input = gbifOccurrenceFacets.input.parse({
       facet: 'SPECIES_KEY',
-      facetOffset: 500_000,
+      facetOffset: 10_000,
       facetLimit: 100,
     });
 
@@ -939,15 +1025,8 @@ describe('gbifOccurrenceFacets occurrenceStatus and IUCN dimensions', () => {
   });
 });
 
-/**
- * #91 — on a scope ranking more than 500,001 buckets GBIF serves a facet page only while
- * facetOffset plus the facetLimit sent (the tool's limit and one lookahead bucket) is at
- * most 500,001, and answers one past it with HTTP 404 and an empty body; a scope that ends
- * before the edge answers a deeper page with 200 and no buckets. These run the real
- * service over a stubbed fetch, so the 404 the handler reads is the error gbifHttpError
- * builds from the response.
- */
-describe('gbifOccurrenceFacets past the 500,001-bucket edge', () => {
+/** Run the real service at GBIF's maximum facet start offset. */
+describe('gbifOccurrenceFacets at the maximum start offset', () => {
   const config = {
     mcpServerName: 'gbif-biodiversity-mcp-server',
     mcpServerVersion: 'test',
@@ -997,9 +1076,9 @@ describe('gbifOccurrenceFacets past the 500,001-bucket edge', () => {
 
   it.each([
     { facetOffset: 0, facetLimit: 10 },
-    { facetOffset: 499_999, facetLimit: 1 },
+    { facetOffset: 10_000, facetLimit: 1 },
   ])(
-    'leaves an empty-body 404 at facetOffset $facetOffset with facetLimit $facetLimit, inside the edge, a bare NotFound',
+    'leaves an empty-body 404 at facetOffset $facetOffset with facetLimit $facetLimit, a bare NotFound',
     async ({ facetOffset, facetLimit }) => {
       const fetch = upstream(emptyNotFound);
       const result = await runToolContract(gbifOccurrenceFacets, {
@@ -1024,47 +1103,11 @@ describe('gbifOccurrenceFacets past the 500,001-bucket edge', () => {
     },
   );
 
-  it.each([
-    { facetOffset: 500_000, facetLimit: 100, reach: '500,101' },
-    { facetOffset: 499_999, facetLimit: 2, reach: '500,002' },
-  ])(
-    'reports an empty-body 404 at facetOffset $facetOffset with facetLimit $facetLimit as pagination_cap_exceeded',
-    async ({ facetOffset, facetLimit, reach }) => {
-      const fetch = upstream(emptyNotFound);
-      const result = await runToolContract(gbifOccurrenceFacets, {
-        facet: 'SPECIES_KEY',
-        facetOffset,
-        facetLimit,
-      });
-
-      expect(result.isError).toBe(true);
-      const error = result.structuredContent?.error as {
-        code: number;
-        message: string;
-        data: { reason: string; recovery: { hint: string } };
-      };
-      expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
-      expect(error.data.reason).toBe('pagination_cap_exceeded');
-      expect(error.message).toContain(`facetOffset ${facetOffset} with facetLimit ${facetLimit}`);
-      expect(error.message).toContain('past position 500,001');
-      expect(error.message).toContain(`reaches position ${reach}`);
-      expect(error.message).toContain('at most 500,000');
-      for (const filter of ['taxonKey', 'country', 'year', 'datasetKey'])
-        expect(error.data.recovery.hint).toContain(filter);
-      const text = JSON.stringify(result.content);
-      expect(text).toContain('past position 500,001');
-      expect(text).toContain('Recovery:');
-      expect(text).toContain('pagination_cap_exceeded');
-      // A 404 is not retried, and the classification adds no request.
-      expect(fetch).toHaveBeenCalledTimes(1);
-    },
-  );
-
-  it('leaves a 404 with a body past the edge a bare NotFound', async () => {
+  it('leaves a 404 with a body at the offset limit a bare NotFound', async () => {
     upstream(() => new Response('Not found', { status: 404, statusText: 'Not Found' }));
     const result = await runToolContract(gbifOccurrenceFacets, {
       facet: 'SPECIES_KEY',
-      facetOffset: 500_000,
+      facetOffset: 10_000,
       facetLimit: 100,
     });
 
@@ -1074,10 +1117,6 @@ describe('gbifOccurrenceFacets past the 500,001-bucket edge', () => {
     expect(error.data?.reason).toBeUndefined();
   });
 
-  /**
-   * Only an empty 404 marks the edge. Any other status past it, empty body included, is
-   * its own failure: a rejected filter, a rate limit, an outage.
-   */
   it.each([
     {
       status: 400,
@@ -1098,13 +1137,13 @@ describe('gbifOccurrenceFacets past the 500,001-bucket edge', () => {
       reason: undefined,
     },
   ])(
-    'leaves an empty-body $status past the edge its own failure, not pagination_cap_exceeded',
+    'keeps an upstream $status at the maximum offset distinct from the local cap',
     async ({ status, statusText, code, reason }) => {
       vi.useFakeTimers();
       upstream(() => new Response('', { status, statusText }));
       const pending = runToolContract(gbifOccurrenceFacets, {
         facet: 'SPECIES_KEY',
-        facetOffset: 500_000,
+        facetOffset: 10_000,
         facetLimit: 100,
       });
       // A 429 or 502 is retried with backoff first; the fake clock runs the waits.
@@ -1126,7 +1165,7 @@ describe('gbifOccurrenceFacets past the 500,001-bucket edge', () => {
     },
   );
 
-  it('returns the exhausted page when a scope ending before the edge answers a deeper page with no buckets', async () => {
+  it('returns the exhausted page when the maximum offset has no buckets', async () => {
     const fetch = upstream(
       () =>
         new Response(
@@ -1136,7 +1175,7 @@ describe('gbifOccurrenceFacets past the 500,001-bucket edge', () => {
     const result = await runToolContract(gbifOccurrenceFacets, {
       facet: 'SPECIES_KEY',
       taxonKey: 2435261,
-      facetOffset: 600_000,
+      facetOffset: 10_000,
       facetLimit: 100,
     });
 
@@ -1145,11 +1184,11 @@ describe('gbifOccurrenceFacets past the 500,001-bucket edge', () => {
     expect(result.structuredContent?.totalOccurrences).toBe(2269);
     expect(result.structuredContent?.truncated).toBeUndefined();
     const exhausted =
-      'No facet values returned at facetOffset 600000. Reset facetOffset to 0 or reduce it to revisit earlier pages.';
+      'No facet values returned at facetOffset 10000. Reset facetOffset to 0 or reduce it to revisit earlier pages.';
     expect(result.structuredContent?.notice).toContain(exhausted);
     expect(JSON.stringify(result.content)).toContain(exhausted);
     const sent = new URL(fetch.mock.calls[0]?.[0] as string).searchParams;
-    expect(sent.get('facetOffset')).toBe('600000');
+    expect(sent.get('facetOffset')).toBe('10000');
     expect(sent.get('facetLimit')).toBe('101');
   });
 
@@ -1157,88 +1196,87 @@ describe('gbifOccurrenceFacets past the 500,001-bucket edge', () => {
     upstream(speciesPage(101));
     const result = await runToolContract(gbifOccurrenceFacets, {
       facet: 'SPECIES_KEY',
-      facetOffset: 499_799,
+      facetOffset: 9_799,
       facetLimit: 100,
     });
 
     expect(result.isError).not.toBe(true);
     expect(result.structuredContent?.truncated).toBe(true);
     const continuation =
-      'Showing 100 facet values; more remain. Re-call with facetOffset 499899 for the next page.';
+      'Showing 100 facet values; more remain. Re-call with facetOffset 9899 for the next page.';
     expect(result.structuredContent?.notice).toContain(continuation);
     expect(JSON.stringify(result.content)).toContain(continuation);
   });
 
-  /**
-   * The next page at the same facetLimit would cross the edge without landing on it —
-   * 499,999 with facetLimit 100 asks GBIF for positions through 500,100 and draws the
-   * empty 404 — so the continuation names the facetLimit that lands on position
-   * 500,001, whose page then carries the edge notice.
-   */
-  it.each([
-    { facetOffset: 499_899, facetLimit: 100, next: 499_999, nextLimit: 1 },
-    { facetOffset: 499_995, facetLimit: 3, next: 499_998, nextLimit: 2 },
-  ])(
-    'caps the continuation at the edge from facetOffset $facetOffset with facetLimit $facetLimit',
-    async ({ facetOffset, facetLimit, next, nextLimit }) => {
-      upstream(speciesPage(facetLimit + 1));
-      const result = await runToolContract(gbifOccurrenceFacets, {
-        facet: 'SPECIES_KEY',
-        facetOffset,
-        facetLimit,
-      });
-      const continuation = `Re-call with facetOffset ${next} and facetLimit ${nextLimit}`;
-      expect(result.structuredContent?.notice).toContain(continuation);
-      expect(JSON.stringify(result.content)).toContain(continuation);
-
-      const fetch = upstream(speciesPage(nextLimit + 1));
-      const following = await runToolContract(gbifOccurrenceFacets, {
-        facet: 'SPECIES_KEY',
-        facetOffset: next,
-        facetLimit: nextLimit,
-      });
-      const sent = new URL(fetch.mock.calls[0]?.[0] as string).searchParams;
-      expect(Number(sent.get('facetOffset')) + Number(sent.get('facetLimit'))).toBe(500_001);
-      expect(following.structuredContent?.notice).toContain('no later page');
-    },
-  );
-
-  it('says GBIF serves no later page when the lookahead bucket is the 500,001st', async () => {
+  it('says GBIF serves no later page when a full page at the offset limit has a lookahead', async () => {
     upstream(speciesPage(101));
     const result = await runToolContract(gbifOccurrenceFacets, {
       facet: 'SPECIES_KEY',
-      facetOffset: 499_900,
+      facetOffset: 10_000,
       facetLimit: 100,
     });
 
     expect(result.isError).not.toBe(true);
     expect(result.structuredContent?.counts).toHaveLength(100);
-    // More buckets do exist — the lookahead proves it — but none past it is served.
+    // The lookahead proves that the ranking continues past the reachable page.
     expect(result.structuredContent?.truncated).toBe(true);
     const notice = result.structuredContent?.notice as string;
-    expect(notice).not.toContain('Re-call with facetOffset 500000');
+    expect(notice).not.toContain('Re-call with facetOffset');
     expect(notice).toContain('Showing 100 facet values; more remain');
-    expect(notice).toContain('past position 500,001');
+    expect(notice).toContain('facetOffset to 10,000');
     expect(notice).toContain('no later page');
     for (const filter of ['taxonKey', 'country', 'year', 'datasetKey'])
       expect(notice).toContain(filter);
     const text = JSON.stringify(result.content);
-    expect(text).toContain('past position 500,001');
-    expect(text).not.toContain('Re-call with facetOffset 500000');
+    expect(text).toContain('facetOffset to 10,000');
+    expect(text).not.toContain('Re-call with facetOffset');
   });
 
-  it('declares both ceilings on the contract and the facetOffset, notice, and cap descriptions', () => {
+  it.each([
+    { offset: 9_950, limit: 100, overlap: 50 },
+    { offset: 10_000, limit: 3, overlap: 3 },
+  ])(
+    'discloses overlap if the requested $limit values at offset $offset already cross the start limit',
+    async ({ offset, limit, overlap }) => {
+      upstream(speciesPage(limit + 1));
+      const result = await runToolContract(gbifOccurrenceFacets, {
+        facet: 'SPECIES_KEY',
+        facetOffset: offset,
+        facetLimit: limit,
+      });
+      const continuation = 'Re-call with facetOffset 10000 and facetLimit 100';
+      expect(result.structuredContent?.truncated).toBe(true);
+      expect(result.structuredContent?.notice).toContain(continuation);
+      expect(result.structuredContent?.notice).toContain(`first ${overlap} values overlap`);
+      expect(JSON.stringify(result.content)).toContain(continuation);
+      expect(JSON.stringify(result.content)).toContain(`first ${overlap} values overlap`);
+    },
+  );
+
+  it('reports exhaustion on an exactly full page with no lookahead at the maximum offset', async () => {
+    upstream(speciesPage(100));
+    const result = await runToolContract(gbifOccurrenceFacets, {
+      facet: 'SPECIES_KEY',
+      facetOffset: 10_000,
+      facetLimit: 100,
+    });
+    expect(result.structuredContent?.counts).toHaveLength(100);
+    expect(result.structuredContent?.truncated).toBeUndefined();
+    expect(result.structuredContent?.notice).not.toContain('more remain');
+    expect(JSON.stringify(result.content)).not.toContain('Re-call with facetOffset');
+  });
+
+  it('declares the start offset limit and the continuation notice', () => {
     const contract = gbifOccurrenceFacets.errors?.find(
       (entry) => entry.reason === 'pagination_cap_exceeded',
     );
     expect(contract?.code).toBe(JsonRpcErrorCode.ValidationError);
-    for (const text of ['1,199,999', '500,001']) expect(contract?.when).toContain(text);
-    for (const text of ['1,199,999', '500,000', 'gbif_match_species', 'DATASET_KEY'])
+    expect(contract?.when).toContain('10,000');
+    for (const text of ['10,000', 'gbif_match_species', 'DATASET_KEY'])
       expect(contract?.recovery).toContain(text);
     const facetOffset = gbifOccurrenceFacets.input.shape.facetOffset.description ?? '';
-    for (const text of ['1,199,999', '500,000', '500,001', 'pagination_cap_exceeded'])
-      expect(facetOffset).toContain(text);
-    expect(gbifOccurrenceFacets.enrichment?.notice?.description).toContain('500,001');
+    for (const text of ['10,000', 'pagination_cap_exceeded']) expect(facetOffset).toContain(text);
+    expect(gbifOccurrenceFacets.enrichment?.notice?.description).toContain('10,000');
     expect(gbifOccurrenceFacets.enrichment?.cap?.description).toContain('notice');
   });
 });

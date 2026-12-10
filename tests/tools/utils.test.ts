@@ -1353,14 +1353,14 @@ describe('occurrence filter table', () => {
  * member passes the check a single value passes: GBIF answers a bad member by adding
  * nothing to the union (`country=ES&country=pt` counts the 1,348 Lynx pardinus records
  * `ES` alone does), and an empty array sends no parameter, which answers the unfiltered
- * scope. Members are sent and echoed as given, never deduplicated or reordered.
+ * scope. Schemas preserve order and duplicates. The occurrence tools resolve country aliases before forwarding or echoing them.
  */
 describe('one value or several (#98)', () => {
   const fields: Record<
     string,
     { schema: () => z.ZodType; good: readonly [unknown, unknown]; bad: readonly unknown[] }
   > = {
-    country: { schema: countryFilter, good: ['ES', 'PT'], bad: ['es', 'ESP', 'Spain', '', 34] },
+    country: { schema: countryFilter, good: ['Spain', 'prt'], bad: [34, null, {}] },
     basisOfRecord: {
       schema: basisOfRecordFilter,
       good: ['PRESERVED_SPECIMEN', 'FOSSIL_SPECIMEN'],
@@ -1431,10 +1431,13 @@ describe('one value or several (#98)', () => {
     },
   );
 
-  it('names the accepted country form, and the member, when a member fails it', () => {
-    const issues = countryFilter().safeParse(['ES', 'pt']).error?.issues ?? [];
-    expect(issues.map((issue) => issue.path)).toEqual([[1]]);
-    expect(issues[0]?.message).toMatch(/^country must be an uppercase ISO 3166-1 alpha-2 code/);
+  it('names the malformed country member when the input shape is invalid', () => {
+    const error = countryFilter().safeParse(['ES', 840]).error;
+    const issue = error?.issues[0];
+    expect(issue?.code).toBe('invalid_union');
+    expect(issue?.code === 'invalid_union' && issue.errors.flat()).toContainEqual(
+      expect.objectContaining({ path: [1], message: 'Expected a country string.' }),
+    );
   });
 
   it('passes checklistTaxonKey arrays, and taxonKey arrays, under their own checklists', () => {

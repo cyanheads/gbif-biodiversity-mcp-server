@@ -205,6 +205,7 @@ describe('gbifSearchSpecies', () => {
     vi.mocked(getGbifService).mockReturnValue({
       searchSpecies: mockSearchSpecies,
       matchSpecies: mockMatchSpecies,
+      getScopeAlternatives: vi.fn().mockResolvedValue([]),
     } as never);
   });
 
@@ -220,6 +221,29 @@ describe('gbifSearchSpecies', () => {
     expect(text).toContain('999');
     expect(text).not.toContain('Backbone key');
     expect(text).not.toContain('Dataset key');
+  });
+
+  it('preserves literal checklist and lineage names on both surfaces', async () => {
+    const taxon = {
+      key: 97,
+      canonicalName: 'A *minor*',
+      scientificName: 'A *minor* B &amp; C',
+      kingdom: 'A *kingdom*',
+      phylum: 'A *phylum*',
+      class: 'A *class*',
+      order: 'A *order*',
+      family: 'A *family*',
+      genus: 'A *genus*',
+    };
+    mockSearchSpecies.mockResolvedValue({ ...emptyPage, results: [taxon], count: 1 });
+    const result = await runToolContract(gbifSearchSpecies, {});
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({ taxa: [taxon] });
+    const text = JSON.stringify(result.content);
+    expect(text).toContain('## A &#42;minor&#42; [A &#42;minor&#42; B &#38;amp; C]');
+    expect(text).toContain(
+      'Kingdom: A &#42;kingdom&#42; › Phylum: A &#42;phylum&#42; › Class: A &#42;class&#42; › Order: A &#42;order&#42; › Family: A &#42;family&#42; › Genus: A &#42;genus&#42;',
+    );
   });
 
   it.each([
