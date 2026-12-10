@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.8.3](changelog/0.8.x/0.8.3.md) — 2026-12-10
+
+GBIF country filters accept codes and exact names, and occurrence and taxonomy errors give more specific recovery.
+
 ## [0.8.2](changelog/0.8.x/0.8.2.md) — 2026-11-19
 
 New occurrence filters (eventDate, geoDistance, elevation, depth, month ranges, array values), a species status filter, and richer occurrence and dataset records; facet paging ceilings, a bare * year, and checklist usage keys now report correctly.
