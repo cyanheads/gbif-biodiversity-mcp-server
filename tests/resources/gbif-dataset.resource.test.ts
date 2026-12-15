@@ -7,6 +7,7 @@ import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { gbifDatasetResource } from '@/mcp-server/resources/definitions/gbif-dataset.resource.js';
+import { required } from '../helpers/tool-contract.js';
 import { callWorker } from '../helpers/worker-request.js';
 
 vi.mock('@/services/gbif/gbif-service.js', () => ({
@@ -63,7 +64,7 @@ describe('gbifDatasetResource', () => {
     });
 
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifDatasetResource.errors });
-    const params = gbifDatasetResource.params.parse({ datasetKey: EBIRD_KEY });
+    const params = required(gbifDatasetResource.params).parse({ datasetKey: EBIRD_KEY });
     const result = await gbifDatasetResource.handler(params, ctx);
 
     expect(result.key).toBe(EBIRD_KEY);
@@ -92,7 +93,7 @@ describe('gbifDatasetResource', () => {
     });
 
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifDatasetResource.errors });
-    const result = gbifDatasetResource.output.parse(
+    const result = required(gbifDatasetResource.output).parse(
       await gbifDatasetResource.handler({ datasetKey: EBIRD_KEY }, ctx),
     );
 
@@ -115,7 +116,7 @@ describe('gbifDatasetResource', () => {
     });
 
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifDatasetResource.errors });
-    const result = gbifDatasetResource.output.parse(
+    const result = required(gbifDatasetResource.output).parse(
       await gbifDatasetResource.handler({ datasetKey: INAT_KEY }, ctx),
     );
 
@@ -124,16 +125,16 @@ describe('gbifDatasetResource', () => {
       publishingOrganizationKey: '28eb1a3f-1c15-4a95-931a-4af90ecb574d',
       recordCount: 1,
     });
-    expect(gbifDatasetResource.output.shape.publishingOrganizationKey.description).toContain(
-      'publishingOrg',
-    );
+    expect(
+      required(gbifDatasetResource.output).shape.publishingOrganizationKey.description,
+    ).toContain('publishingOrg');
   });
 
   it('throws not_found when key is missing from response', async () => {
     mockGetDataset.mockResolvedValue({ key: undefined });
 
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifDatasetResource.errors });
-    const params = gbifDatasetResource.params.parse({ datasetKey: MISSING_KEY });
+    const params = required(gbifDatasetResource.params).parse({ datasetKey: MISSING_KEY });
 
     await expect(gbifDatasetResource.handler(params, ctx)).rejects.toMatchObject({
       data: { reason: 'not_found' },
@@ -151,11 +152,13 @@ describe('gbifDatasetResource', () => {
     );
 
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifDatasetResource.errors });
-    const params = gbifDatasetResource.params.parse({
+    const params = required(gbifDatasetResource.params).parse({
       datasetKey: MISSING_KEY,
     });
 
-    const err = await gbifDatasetResource.handler(params, ctx).catch((e: unknown) => e);
+    const err = await Promise.resolve(gbifDatasetResource.handler(params, ctx)).catch(
+      (e: unknown) => e,
+    );
     expect(err).toMatchObject({ data: { reason: 'not_found' } });
     expect((err as McpError).message).toMatch(/not found in GBIF/);
     expect((err as McpError).message).not.toContain('HTTP 404');
@@ -166,7 +169,7 @@ describe('gbifDatasetResource', () => {
     mockGetDataset.mockRejectedValue(upstream);
 
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifDatasetResource.errors });
-    const params = gbifDatasetResource.params.parse({ datasetKey: EBIRD_KEY });
+    const params = required(gbifDatasetResource.params).parse({ datasetKey: EBIRD_KEY });
 
     await expect(gbifDatasetResource.handler(params, ctx)).rejects.toBe(upstream);
   });
@@ -181,7 +184,7 @@ describe('gbifDatasetResource', () => {
     });
 
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifDatasetResource.errors });
-    const params = gbifDatasetResource.params.parse({
+    const params = required(gbifDatasetResource.params).parse({
       datasetKey: EBIRD_KEY,
     });
     const result = await gbifDatasetResource.handler(params, ctx);
@@ -197,7 +200,7 @@ describe('gbifDatasetResource', () => {
     mockGetDataset.mockResolvedValue({ key: INAT_KEY, numRecords: 999, recordCount: 111 });
 
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifDatasetResource.errors });
-    const params = gbifDatasetResource.params.parse({ datasetKey: INAT_KEY });
+    const params = required(gbifDatasetResource.params).parse({ datasetKey: INAT_KEY });
     const result = await gbifDatasetResource.handler(params, ctx);
 
     expect(result.recordCount).toBe(999);
@@ -207,7 +210,7 @@ describe('gbifDatasetResource', () => {
     mockGetDataset.mockResolvedValue({ key: INAT_KEY, recordCount: 777 });
 
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifDatasetResource.errors });
-    const params = gbifDatasetResource.params.parse({ datasetKey: INAT_KEY });
+    const params = required(gbifDatasetResource.params).parse({ datasetKey: INAT_KEY });
     const result = await gbifDatasetResource.handler(params, ctx);
 
     expect(result.recordCount).toBe(777);
@@ -220,7 +223,7 @@ describe('gbifDatasetResource', () => {
     });
 
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifDatasetResource.errors });
-    const params = gbifDatasetResource.params.parse({ datasetKey: INAT_KEY });
+    const params = required(gbifDatasetResource.params).parse({ datasetKey: INAT_KEY });
     const result = await gbifDatasetResource.handler(params, ctx);
 
     expect(result.citationText).toBe('Some author 2024.');
@@ -230,7 +233,7 @@ describe('gbifDatasetResource', () => {
     mockGetDataset.mockResolvedValue({ key: INAT_KEY });
 
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifDatasetResource.errors });
-    const params = gbifDatasetResource.params.parse({ datasetKey: INAT_KEY });
+    const params = required(gbifDatasetResource.params).parse({ datasetKey: INAT_KEY });
     const result = await gbifDatasetResource.handler(params, ctx);
 
     expect(result.key).toBe(INAT_KEY);
@@ -250,14 +253,14 @@ describe('gbifDatasetResource', () => {
     mockGetDataset.mockResolvedValue({ key: EBIRD_KEY, contacts: makeContacts(42) });
 
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifDatasetResource.errors });
-    const params = gbifDatasetResource.params.parse({ datasetKey: EBIRD_KEY });
+    const params = required(gbifDatasetResource.params).parse({ datasetKey: EBIRD_KEY });
     const result = await gbifDatasetResource.handler(params, ctx);
 
     expect(result.contacts).toHaveLength(10);
     expect(result.contactsTotal).toBe(42);
     expect(result.contactsReturned).toBe(10);
-    expect(result.contacts![0].firstName).toBe('First0');
-    expect(result.contacts![0].email).toEqual(['contact0@example.org']);
+    expect(required(result.contacts![0]).firstName).toBe('First0');
+    expect(required(result.contacts![0]).email).toEqual(['contact0@example.org']);
   });
 
   it('exposes temporal and geographic coverage (#28)', async () => {
@@ -270,7 +273,7 @@ describe('gbifDatasetResource', () => {
     });
 
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifDatasetResource.errors });
-    const params = gbifDatasetResource.params.parse({
+    const params = required(gbifDatasetResource.params).parse({
       datasetKey: EBIRD_KEY,
     });
     const result = await gbifDatasetResource.handler(params, ctx);
@@ -314,7 +317,7 @@ describe('gbifDatasetResource', () => {
     mockCount.mockResolvedValue(0);
 
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifDatasetResource.errors });
-    const result = gbifDatasetResource.output.parse(
+    const result = required(gbifDatasetResource.output).parse(
       await gbifDatasetResource.handler(
         { datasetKey: '59f27a74-b861-4e34-a2d8-a50b75a83caa' },
         ctx,
@@ -331,14 +334,35 @@ describe('gbifDatasetResource', () => {
         { boundingBox: boxOnly },
       ],
     });
-    expect(gbifDatasetResource.output.shape.deleted.description).toContain('no longer published');
+    expect(required(gbifDatasetResource.output).shape.deleted.description).toContain(
+      'no longer published',
+    );
+  });
+
+  it('keeps a publication date independently of null registry metadata', async () => {
+    const pubDate = '2021-07-16T00:00:00.000+00:00';
+    mockGetDataset.mockResolvedValue({
+      key: INAT_KEY,
+      pubDate,
+      modified: null,
+      version: null,
+      duplicateOfDatasetKey: null,
+      numRecords: 0,
+    });
+    const result = required(gbifDatasetResource.output).parse(
+      await gbifDatasetResource.handler(
+        { datasetKey: INAT_KEY },
+        createMockContext({ errors: gbifDatasetResource.errors }),
+      ),
+    );
+    expect(JSON.parse(JSON.stringify(result))).toEqual({ key: INAT_KEY, pubDate, recordCount: 0 });
   });
 
   it('returns no deleted field for a published dataset', async () => {
     mockGetDataset.mockResolvedValue({ key: INAT_KEY, numRecords: 1 });
 
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifDatasetResource.errors });
-    const result = gbifDatasetResource.output.parse(
+    const result = required(gbifDatasetResource.output).parse(
       await gbifDatasetResource.handler({ datasetKey: INAT_KEY }, ctx),
     );
 
@@ -350,7 +374,7 @@ describe('gbifDatasetResource', () => {
     mockGetDataset.mockResolvedValue({ key: EBIRD_KEY, contacts: makeContacts(3) });
 
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifDatasetResource.errors });
-    const params = gbifDatasetResource.params.parse({ datasetKey: EBIRD_KEY });
+    const params = required(gbifDatasetResource.params).parse({ datasetKey: EBIRD_KEY });
     const result = await gbifDatasetResource.handler(params, ctx);
 
     expect(result.contacts).toHaveLength(3);
@@ -362,7 +386,7 @@ describe('gbifDatasetResource', () => {
     mockGetDataset.mockResolvedValue({ key: INAT_KEY });
 
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifDatasetResource.errors });
-    const params = gbifDatasetResource.params.parse({ datasetKey: INAT_KEY });
+    const params = required(gbifDatasetResource.params).parse({ datasetKey: INAT_KEY });
     await gbifDatasetResource.handler(params, ctx);
 
     expect(mockGetDataset).toHaveBeenCalledWith(INAT_KEY, ctx);
@@ -374,7 +398,7 @@ describe('gbifDatasetResource', () => {
     mockCount.mockResolvedValue(1775781186);
 
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifDatasetResource.errors });
-    const params = gbifDatasetResource.params.parse({ datasetKey: EBIRD_KEY });
+    const params = required(gbifDatasetResource.params).parse({ datasetKey: EBIRD_KEY });
     const result = await gbifDatasetResource.handler(params, ctx);
 
     expect(mockCount).toHaveBeenCalledWith(EBIRD_KEY, ctx);
@@ -390,7 +414,7 @@ describe('gbifDatasetResource', () => {
     mockCount.mockResolvedValue(30622351);
 
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifDatasetResource.errors });
-    const params = gbifDatasetResource.params.parse({ datasetKey: ABSENCE_HEAVY_KEY });
+    const params = required(gbifDatasetResource.params).parse({ datasetKey: ABSENCE_HEAVY_KEY });
     const result = await gbifDatasetResource.handler(params, ctx);
 
     expect(mockCount).toHaveBeenCalledWith(ABSENCE_HEAVY_KEY, ctx);
@@ -402,7 +426,7 @@ describe('gbifDatasetResource', () => {
    * alone, so the field description is the only place the scope can be stated.
    */
   it('scopes the recordCount description and names the presence-scoped tool', () => {
-    const description = gbifDatasetResource.output.shape.recordCount.description ?? '';
+    const description = required(gbifDatasetResource.output).shape.recordCount.description ?? '';
 
     expect(description).toContain('occurrenceStatus');
     expect(description).toContain('absence records');
@@ -412,9 +436,11 @@ describe('gbifDatasetResource', () => {
   /** #38 — the resource had the same gap as the tool: a malformed key round-tripped. */
   it('rejects a non-UUID datasetKey without issuing a request', async () => {
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifDatasetResource.errors });
-    const params = gbifDatasetResource.params.parse({ datasetKey: 'not-a-uuid' });
+    const params = required(gbifDatasetResource.params).parse({ datasetKey: 'not-a-uuid' });
 
-    const err = await gbifDatasetResource.handler(params, ctx).catch((e: unknown) => e);
+    const err = await Promise.resolve(gbifDatasetResource.handler(params, ctx)).catch(
+      (e: unknown) => e,
+    );
 
     expect(err).toMatchObject({ data: { reason: 'invalid_filter' } });
     expect(mockGetDataset).not.toHaveBeenCalled();

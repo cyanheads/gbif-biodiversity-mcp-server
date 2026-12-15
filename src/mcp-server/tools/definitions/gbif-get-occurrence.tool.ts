@@ -7,6 +7,13 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { getGbifService } from '@/services/gbif/gbif-service.js';
 import type { RawGadm, RawGadmLevel, RawOccurrenceRecord } from '@/services/gbif/types.js';
+import {
+  checklistTaxon,
+  checklistTaxonSchema,
+  formatChecklistTaxon,
+  mediaLinks,
+  mediaReferenceSchema,
+} from '../occurrence-projections.js';
 import { escapeMarkdownText, linkOrEscapedText } from '../utils.js';
 
 /** Output schema for one GADM administrative level. A fresh instance per call keeps the emitted JSON Schema inline (no $ref). */
@@ -44,7 +51,7 @@ const compactGadm = (g: RawGadm | undefined) => {
 export const gbifGetOccurrence = tool('gbif_get_occurrence', {
   title: 'Get Occurrence Record',
   description:
-    "Fetch a single occurrence record by its GBIF occurrence key. Returns the Darwin Core record — coordinates with what the publisher withheld or generalized about them (informationWithheld, dataGeneralizations), elevation and depth, administrative geography (GADM levels 0–3), dates, collections metadata, collector identifiers and record number, the identification date (dateIdentified), the recorder's remarks, habitat, sampling protocol and organism quantity, type status, establishment means, the backbone key at every rank, the accepted taxon behind a synonym, conservation status, license, rights holder, publishing organization, the source dataset's name, the link to the source record (references), media links with their rights holders, duplicate-cluster membership (isInCluster), and quality issue flags. Check occurrenceStatus before reading the record as a sighting: NOT_DETECTED (ABSENT or NOT_DETECTED in the occurrenceStatus filter) means a survey looked for the taxon and did not find it. Use the occurrence key from gbif_search_occurrences results.",
+    "Fetch a single occurrence record by its GBIF occurrence key. Returns the Darwin Core record — coordinates with what the publisher withheld or generalized about them (informationWithheld, dataGeneralizations), elevation and depth, administrative geography (GADM levels 0–3), dates, collections metadata, collector identifiers and record number, the identification date (dateIdentified), the recorder's remarks, habitat, sampling protocol and organism quantity, type status, establishment means, the Backbone key at every rank, the Catalogue of Life interpretation (checklistTaxon) when available, the accepted taxon behind a synonym, conservation status, license, rights holder, publishing organization, the source dataset's name, the link to the source record (references), media links with their rights holders, cluster membership (isInCluster), and quality issue flags. Check occurrenceStatus before reading the record as a sighting: NOT_DETECTED (ABSENT or NOT_DETECTED in the occurrenceStatus filter) means a survey looked for the taxon and did not find it. Set includeRelated to fetch GBIF's experimental links to other occurrences. Each link is a candidate relationship and does not establish that two records are duplicates. Use the occurrence key from gbif_search_occurrences results.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     occurrenceKey: z
@@ -52,6 +59,12 @@ export const gbifGetOccurrence = tool('gbif_get_occurrence', {
       .int()
       .positive()
       .describe('GBIF occurrence key from gbif_search_occurrences results.'),
+    includeRelated: z
+      .boolean()
+      .default(false)
+      .describe(
+        'Fetch related occurrence keys and GBIF’s reasons in one additional request. Defaults to false.',
+      ),
   }),
   output: z.object({
     key: z.number().optional().describe('GBIF occurrence key.'),
@@ -74,35 +87,40 @@ export const gbifGetOccurrence = tool('gbif_get_occurrence', {
       .describe(
         "Link to the source record as the publisher supplies it, usually an http(s) URL — on many specimens the record's only URL, distinct from occurrenceID. May be absent.",
       ),
+    checklistTaxon: checklistTaxonSchema
+      .optional()
+      .describe(
+        'Catalogue of Life interpretation when supplied by GBIF. Top-level taxon fields remain Backbone values.',
+      ),
     taxonKey: z.number().optional().describe('Backbone taxon key.'),
-    scientificName: z.string().optional().describe('Scientific name from occurrence record.'),
-    canonicalName: z.string().optional().describe('Canonical name without authorship.'),
-    kingdom: z.string().optional().describe('Kingdom classification.'),
+    scientificName: z.string().optional().describe('Backbone scientific name on this record.'),
+    canonicalName: z.string().optional().describe('Backbone canonical name without authorship.'),
+    kingdom: z.string().optional().describe('Backbone kingdom classification.'),
     kingdomKey: z
       .number()
       .optional()
       .describe('Backbone taxon key for the kingdom. May be absent.'),
-    phylum: z.string().optional().describe('Phylum classification.'),
+    phylum: z.string().optional().describe('Backbone phylum classification.'),
     phylumKey: z.number().optional().describe('Backbone taxon key for the phylum. May be absent.'),
-    class: z.string().optional().describe('Class classification. May be absent.'),
+    class: z.string().optional().describe('Backbone class classification. May be absent.'),
     classKey: z.number().optional().describe('Backbone taxon key for the class. May be absent.'),
-    order: z.string().optional().describe('Order classification.'),
+    order: z.string().optional().describe('Backbone order classification.'),
     orderKey: z.number().optional().describe('Backbone taxon key for the order. May be absent.'),
-    family: z.string().optional().describe('Family classification.'),
+    family: z.string().optional().describe('Backbone family classification.'),
     familyKey: z.number().optional().describe('Backbone taxon key for the family. May be absent.'),
-    genus: z.string().optional().describe('Genus classification.'),
+    genus: z.string().optional().describe('Backbone genus classification.'),
     genusKey: z.number().optional().describe('Backbone taxon key for the genus. May be absent.'),
-    species: z.string().optional().describe('Species canonical name.'),
+    species: z.string().optional().describe('Backbone species canonical name.'),
     speciesKey: z
       .number()
       .optional()
       .describe('Backbone taxon key for the species. May be absent.'),
-    taxonRank: z.string().optional().describe('Taxonomic rank of the identified taxon.'),
+    taxonRank: z.string().optional().describe('Backbone rank of the identified taxon.'),
     taxonomicStatus: z
       .string()
       .optional()
       .describe(
-        'Status of the identification carried on this record — ACCEPTED, PROVISIONALLY_ACCEPTED, SYNONYM, DOUBTFUL, and so on. Says whether the occurrence was filed under an accepted name or a synonym. May be absent.',
+        'Backbone status of the identification carried on this record — ACCEPTED, PROVISIONALLY_ACCEPTED, SYNONYM, DOUBTFUL, and so on. Says whether the occurrence was filed under an accepted name or a synonym. May be absent.',
       ),
     acceptedTaxonKey: z
       .number()
@@ -114,7 +132,7 @@ export const gbifGetOccurrence = tool('gbif_get_occurrence', {
       .string()
       .optional()
       .describe(
-        'Scientific name of the accepted taxon as GBIF writes it, with authorship where GBIF has one (e.g. "Quercus castanea Née") — the accepted counterpart of scientificName. May be absent.',
+        'Scientific name of the accepted Backbone taxon, with authorship where GBIF has one (e.g. "Quercus castanea Née") — the accepted counterpart of scientificName. May be absent.',
       ),
     decimalLatitude: z
       .number()
@@ -287,8 +305,30 @@ export const gbifGetOccurrence = tool('gbif_get_occurrence', {
       .boolean()
       .optional()
       .describe(
-        'True when GBIF flags the record as a likely duplicate of another — the flag the isInCluster filter on gbif_search_occurrences, gbif_count_occurrences, and gbif_occurrence_facets selects on. GBIF exposes membership only, with no cluster identifier. May be absent.',
+        'True for a member of a GBIF cluster. The isInCluster filter set to false drops every member without keeping a representative. This record carries no cluster identifier. Use includeRelated to inspect candidate links. May be absent.',
       ),
+    relatedOccurrences: z
+      .array(
+        z
+          .object({
+            key: z
+              .int()
+              .positive()
+              .describe('GBIF occurrence key to pass as occurrenceKey to gbif_get_occurrence.'),
+            reasons: z
+              .array(z.string())
+              .describe('Reasons for the candidate link in GBIF order and spelling.'),
+          })
+          .describe('A candidate relationship from the experimental GBIF lookup.'),
+      )
+      .optional()
+      .describe(
+        'Present on a successful includeRelated lookup. An empty list means GBIF returned no links.',
+      ),
+    relatedOccurrencesNotice: z
+      .string()
+      .optional()
+      .describe('Why the requested related occurrences are unavailable.'),
     issues: z.array(z.string()).optional().describe('GBIF data quality issue flags.'),
     media: z
       .array(
@@ -297,6 +337,7 @@ export const gbifGetOccurrence = tool('gbif_get_occurrence', {
             type: z.string().optional().describe('Media type (StillImage, Sound, etc.).'),
             format: z.string().optional().describe('MIME format of the media.'),
             identifier: z.string().optional().describe('URL to the media file.'),
+            references: mediaReferenceSchema,
             title: z.string().optional().describe('Media title.'),
             license: z.string().optional().describe('License for the media.'),
             rightsHolder: z
@@ -336,8 +377,11 @@ export const gbifGetOccurrence = tool('gbif_get_occurrence', {
   async handler(input, ctx) {
     ctx.log.info('Fetching occurrence record', { occurrenceKey: input.occurrenceKey });
     let raw: RawOccurrenceRecord;
+    const service = getGbifService();
     try {
-      raw = await getGbifService().getOccurrence(input.occurrenceKey, ctx);
+      raw = input.includeRelated
+        ? await service.getOccurrence(input.occurrenceKey, ctx, true)
+        : await service.getOccurrence(input.occurrenceKey, ctx);
     } catch (err) {
       if (err instanceof McpError && err.code === -32001) {
         throw ctx.fail('not_found', `Occurrence key ${input.occurrenceKey} not found in GBIF.`);
@@ -349,13 +393,23 @@ export const gbifGetOccurrence = tool('gbif_get_occurrence', {
       throw ctx.fail('not_found', `Occurrence key ${input.occurrenceKey} not found in GBIF.`);
     }
 
+    const relatedOccurrences = input.includeRelated
+      ? await service.getRelatedOccurrences(input.occurrenceKey, ctx)
+      : undefined;
     return {
       key: raw.key,
+      ...(relatedOccurrences && { relatedOccurrences }),
+      ...(input.includeRelated &&
+        !relatedOccurrences && {
+          relatedOccurrencesNotice:
+            'The experimental GBIF related occurrence lookup is unavailable. Please retry with includeRelated later.',
+        }),
       datasetKey: raw.datasetKey,
       datasetName: raw.datasetName,
       occurrenceID: raw.occurrenceID,
       references: raw.references,
       taxonKey: raw.taxonKey,
+      checklistTaxon: checklistTaxon(raw),
       scientificName: raw.scientificName,
       canonicalName: raw.canonicalName,
       kingdom: raw.kingdom,
@@ -425,6 +479,7 @@ export const gbifGetOccurrence = tool('gbif_get_occurrence', {
             type: m.type,
             format: m.format,
             identifier: m.identifier,
+            references: m.references ?? undefined,
             title: m.title,
             license: m.license,
             rightsHolder: m.rightsHolder,
@@ -454,6 +509,7 @@ export const gbifGetOccurrence = tool('gbif_get_occurrence', {
       lines.push(`**Accepted taxon key:** ${result.acceptedTaxonKey}`);
     if (result.taxonRank) lines.push(`**Rank:** ${result.taxonRank}`);
     if (result.taxonomicStatus) lines.push(`**Taxonomic status:** ${result.taxonomicStatus}`);
+    if (result.checklistTaxon) lines.push(formatChecklistTaxon(result.checklistTaxon));
     if (result.basisOfRecord) lines.push(`**Basis of record:** ${result.basisOfRecord}`);
     if (result.typeStatus) lines.push(`**Type status:** ${escapeMarkdownText(result.typeStatus)}`);
     /**
@@ -566,6 +622,17 @@ export const gbifGetOccurrence = tool('gbif_get_occurrence', {
     if (result.datasetName)
       lines.push(`**Dataset name:** ${escapeMarkdownText(result.datasetName)}`);
     if (result.isInCluster != null) lines.push(`**In cluster:** ${result.isInCluster}`);
+    if (result.relatedOccurrences) {
+      lines.push(`**Related occurrences:** ${result.relatedOccurrences.length} candidate links`);
+      for (const { key, reasons } of result.relatedOccurrences) {
+        const labels = reasons.map((reason) =>
+          /^[A-Za-z0-9_]+$/.test(reason) ? `\`${reason}\`` : escapeMarkdownText(reason),
+        );
+        lines.push(`  - ${key} — ${labels.join(', ')}`);
+      }
+      lines.push('');
+    }
+    if (result.relatedOccurrencesNotice) lines.push(result.relatedOccurrencesNotice);
     if (result.publishingCountry) lines.push(`**Publishing country:** ${result.publishingCountry}`);
     if (result.publishingOrganizationKey)
       lines.push(
@@ -584,7 +651,7 @@ export const gbifGetOccurrence = tool('gbif_get_occurrence', {
         const mediaRights = m.rightsHolder
           ? ` (rights holder: ${escapeMarkdownText(m.rightsHolder)})`
           : '';
-        const mediaLink = m.identifier ? `: ${linkOrEscapedText(m.identifier)}` : '';
+        const mediaLink = mediaLinks(m);
         lines.push(
           `  - ${mediaType}${mediaTitle}${mediaFmt}${mediaLicense}${mediaRights}${mediaLink}`,
         );

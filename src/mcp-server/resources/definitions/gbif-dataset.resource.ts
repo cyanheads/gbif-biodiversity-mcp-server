@@ -26,7 +26,7 @@ export const gbifDatasetResource = resource('gbif://dataset/{datasetKey}', {
   name: 'gbif-dataset',
   title: 'GBIF Dataset',
   description:
-    "Dataset metadata — title, description, citation, license, contacts, temporal and geographic coverage with its bounding boxes, the deletion timestamp of a dataset GBIF no longer publishes, and the publishing organization key that gbif_search_datasets takes as publishingOrg. Stable URI for provenance context. Use the dataset UUID from gbif_search_datasets or an occurrence record's datasetKey field.",
+    "Dataset metadata — title, description, version, publication date, registry modification date, possible duplicate (duplicateOfDatasetKey), citation, license, contacts, temporal and geographic coverage with its bounding boxes, the deletion timestamp of a dataset GBIF no longer publishes, and the publishing organization key that gbif_search_datasets takes as publishingOrg. Stable URI for provenance context. Use the dataset UUID from gbif_search_datasets or an occurrence record's datasetKey field.",
   mimeType: 'application/json',
   params: z.object({
     datasetKey: z.string().describe('Dataset UUID (8-4-4-4-12 hex).'),
@@ -34,6 +34,18 @@ export const gbifDatasetResource = resource('gbif://dataset/{datasetKey}', {
   output: z.object({
     key: z.string().optional().describe('Dataset UUID.'),
     title: z.string().optional().describe('Dataset title.'),
+    duplicateOfDatasetKey: z
+      .string()
+      .optional()
+      .describe(
+        'UUID of a dataset GBIF links as a possible duplicate. The records may overlap. Do not sum the counts. Links can be reciprocal and do not establish which copy supersedes the other.',
+      ),
+    version: z.string().optional().describe('Dataset version as GBIF reports it.'),
+    pubDate: z.string().optional().describe('Dataset publication date.'),
+    modified: z
+      .string()
+      .optional()
+      .describe('Last change to the GBIF registry entry. The data itself may be unchanged.'),
     deleted: z
       .string()
       .optional()
@@ -213,6 +225,10 @@ export const gbifDatasetResource = resource('gbif://dataset/{datasetKey}', {
     return {
       key: raw.key,
       title: raw.title,
+      duplicateOfDatasetKey: raw.duplicateOfDatasetKey ?? undefined,
+      version: raw.version ?? undefined,
+      pubDate: raw.pubDate ?? undefined,
+      modified: raw.modified ?? undefined,
       deleted: raw.deleted,
       type: raw.type,
       description: raw.description ? stripHtml(raw.description) : undefined,

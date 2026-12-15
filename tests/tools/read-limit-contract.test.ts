@@ -2,21 +2,23 @@
 import { z } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
-import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { gbifBulkMatchSpecies } from '@/mcp-server/tools/definitions/gbif-bulk-match-species.tool.js';
+import { gbifCountOccurrences } from '@/mcp-server/tools/definitions/gbif-count-occurrences.tool.js';
 import { gbifGetDataset } from '@/mcp-server/tools/definitions/gbif-get-dataset.tool.js';
 import { gbifGetSpeciesChildren } from '@/mcp-server/tools/definitions/gbif-get-species-children.tool.js';
+import { gbifMatchSpecies } from '@/mcp-server/tools/definitions/gbif-match-species.tool.js';
 import { gbifOccurrenceFacets } from '@/mcp-server/tools/definitions/gbif-occurrence-facets.tool.js';
 import { gbifSearchDatasets } from '@/mcp-server/tools/definitions/gbif-search-datasets.tool.js';
 import { gbifSearchOccurrences } from '@/mcp-server/tools/definitions/gbif-search-occurrences.tool.js';
 import { gbifSearchPublishers } from '@/mcp-server/tools/definitions/gbif-search-publishers.tool.js';
 import { gbifSearchSpecies } from '@/mcp-server/tools/definitions/gbif-search-species.tool.js';
 import { initGbifService } from '@/services/gbif/gbif-service.js';
+import { required, runToolContract } from '../helpers/tool-contract.js';
 
 const cases = [
   { tool: gbifSearchOccurrences, field: 'limit', cap: 300, input: {} },
-  { tool: gbifOccurrenceFacets, field: 'facetLimit', cap: 100, input: { facet: 'COUNTRY' } },
+  { tool: gbifOccurrenceFacets, field: 'facetLimit', cap: 999, input: { facet: 'COUNTRY' } },
   {
     tool: gbifGetDataset,
     field: 'contactLimit',
@@ -105,6 +107,145 @@ function fixture(count = 2) {
   vi.stubGlobal('fetch', fetch);
   return fetch;
 }
+
+describe('matching inputs', () => {
+  it('preserves padded names through both lookup forms and reports genuine misses', async () => {
+    const fetch = vi.fn(async (_address: string) => Response.json({ matchType: 'NONE' }));
+    vi.stubGlobal('fetch', fetch);
+    const name = ' Fagus sylvatica ';
+    const single = await runToolContract(gbifMatchSpecies, { name });
+    expect(single.structuredContent?.error).toMatchObject({ data: { reason: 'no_match' } });
+    expect(JSON.stringify(single.content)).toContain('no_match');
+    const bulk = await runToolContract(gbifBulkMatchSpecies, { names: [name, { name }] });
+    expect(bulk.structuredContent?.results).toEqual([
+      { name, matchType: 'NONE' },
+      { name, matchType: 'NONE' },
+    ]);
+    expect(JSON.stringify(bulk.content)).toContain('NONE');
+    expect(fetch.mock.calls.map(([address]) => new URL(address).searchParams.get('name'))).toEqual([
+      name,
+      name,
+      name,
+    ]);
+  });
+});
+
+describe('form inputs', () => {
+  const occurrence = [
+    'scientificName',
+    'stateProvince',
+    'geometry',
+    'decimalLatitude',
+    'decimalLongitude',
+    'coordinateUncertaintyInMeters',
+    'geoDistance',
+    'elevation',
+    'depth',
+    'year',
+    'month',
+    'eventDate',
+    'gadmGid',
+    'catalogNumber',
+    'institutionCode',
+    'recordedBy',
+    'datasetKey',
+    'publishingOrg',
+    'typeStatus',
+    'establishmentMeans',
+    'checklistTaxonKey',
+    'country',
+    'publishingCountry',
+  ];
+  it.each([
+    { tool: gbifSearchOccurrences, fields: occurrence, extra: { limit: 301, offset: 4 } },
+    {
+      tool: gbifCountOccurrences,
+      fields: occurrence,
+      extra: { taxonKey: 0, hasCoordinate: false },
+    },
+    { tool: gbifOccurrenceFacets, fields: occurrence, extra: { facet: 'COUNTRY' } },
+    {
+      tool: gbifSearchSpecies,
+      fields: ['q', 'kingdom', 'family', 'genus', 'datasetKey'],
+      extra: {},
+    },
+    {
+      tool: gbifSearchDatasets,
+      fields: ['q', 'publishingCountry', 'publishingOrg', 'hostingOrg'],
+      extra: {},
+    },
+    { tool: gbifSearchPublishers, fields: ['q', 'country'], extra: {} },
+  ])(
+    'omits untouched fields on $tool.name from requests and both surfaces',
+    async ({ tool, fields, extra }) => {
+      const fetch = fixture(0);
+      const control = await runToolContract(tool, extra);
+      expect(control.isError).not.toBe(true);
+      const form = await runToolContract(tool, {
+        ...extra,
+        ...Object.fromEntries(fields.map((field) => [field, ''])),
+      });
+      expect(form.structuredContent).toEqual(control.structuredContent);
+      expect(form.content).toEqual(control.content);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(required(fetch.mock.calls[1])[0]).toBe(required(fetch.mock.calls[0])[0]);
+    },
+  );
+
+  it.each([undefined, '7ddf754f-d193-4cc9-b351-99906754a03b'])(
+    'rejects blank names before matching on %s',
+    async (checklistKey) => {
+      const fetch = fixture();
+      const options = { checklistKey, strict: true };
+      for (const name of ['', ' \t\n']) {
+        const single = await runToolContract(gbifMatchSpecies, { ...options, name });
+        expect(single.structuredContent?.error).toMatchObject({
+          data: {
+            reason: 'invalid_arguments',
+            recovery: { hint: expect.stringContaining('nonblank scientific name') },
+          },
+        });
+        expect(JSON.stringify(single.content)).toContain('nonblank scientific name');
+        for (const entry of [name, { name }]) {
+          for (const index of [1, 50]) {
+            const names = [...Array.from({ length: index }, () => 'Fagus sylvatica'), entry];
+            const bulk = await runToolContract(gbifBulkMatchSpecies, { ...options, names });
+            expect(bulk.structuredContent?.error).toMatchObject({
+              data: {
+                reason: 'invalid_arguments',
+                recovery: { hint: expect.stringContaining('nonblank scientific name') },
+              },
+            });
+            expect(JSON.stringify(bulk.content)).toContain(`names.${index}`);
+            expect(JSON.stringify(bulk.content)).toContain('nonblank scientific name');
+          }
+        }
+      }
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps an empty kingdom in the remainder and omits it from lookups', async () => {
+    const fetch = vi.fn(async (_address: string) =>
+      Response.json({ matchType: 'NONE', note: 'Multiple equal matches for Oenanthe' }),
+    );
+    vi.stubGlobal('fetch', fetch);
+    const entry = { name: 'Oenanthe', kingdom: '' };
+    const single = await runToolContract(gbifMatchSpecies, entry);
+    expect(single.structuredContent?.error?.message).toContain('Retry with kingdom');
+    expect(JSON.stringify(single.content)).toContain('Retry with kingdom');
+    const bulk = await runToolContract(gbifBulkMatchSpecies, {
+      names: Array.from({ length: 51 }, () => entry),
+    });
+    expect(bulk.structuredContent?.unprocessedNames).toEqual([entry]);
+    expect(JSON.stringify(bulk.content)).toContain('Oenanthe (kingdom: )');
+    expect(JSON.stringify(bulk.structuredContent?.results)).toContain('Resubmit this name');
+    expect(JSON.stringify(bulk.content)).toContain('Resubmit this name');
+    expect(fetch).toHaveBeenCalledTimes(51);
+    for (const [address] of fetch.mock.calls)
+      expect(new URL(address).searchParams.has('kingdom')).toBe(false);
+  });
+});
 
 describe('read limit contract', () => {
   it.each([
@@ -201,7 +342,7 @@ describe('read limit contract', () => {
       expect(edge.isError).not.toBe(true);
       expect(edge.structuredContent).toMatchObject({ limit: 1000, offset: ceiling - 1000 });
       expect(fetch).toHaveBeenCalledTimes(1);
-      expect(new URL(fetch.mock.calls[0][0]).searchParams.get('limit')).toBe('1000');
+      expect(new URL(required(fetch.mock.calls[0])[0]).searchParams.get('limit')).toBe('1000');
       const past = await runToolContract(tool, {
         ...filters,
         limit: 1001,
@@ -234,16 +375,16 @@ describe('read limit contract', () => {
     const input = { facet: 'SPECIES_KEY', taxonKey: 2435261 } as const;
     const edge = await runToolContract(gbifOccurrenceFacets, {
       ...input,
-      facetLimit: 101,
+      facetLimit: 1000,
       facetOffset: 10_000,
     });
     expect(edge.isError).not.toBe(true);
-    expect(edge.structuredContent).toMatchObject({ facetLimit: 100, facetOffset: 10_000 });
+    expect(edge.structuredContent).toMatchObject({ facetLimit: 999, facetOffset: 10_000 });
     expect(fetch).toHaveBeenCalledTimes(1);
-    const sent = new URL(fetch.mock.calls[0][0]).searchParams;
-    expect(sent.get('facetLimit')).toBe('101');
+    const sent = new URL(required(fetch.mock.calls[0])[0]).searchParams;
+    expect(sent.get('facetLimit')).toBe('1000');
     expect(sent.get('facetOffset')).toBe('10000');
-    for (const facetLimit of [100, 101]) {
+    for (const facetLimit of [100, 101, 999, 1000]) {
       const past = await runToolContract(gbifOccurrenceFacets, {
         ...input,
         facetLimit,
@@ -263,19 +404,19 @@ describe('read limit contract', () => {
   it('uses applied facet size for lookahead, re-slicing and continuation', async () => {
     const fetch = vi.fn().mockImplementation((address: string) => {
       const url = new URL(address);
-      expect(url.searchParams.get('facetLimit')).toBe('101');
+      expect(url.searchParams.get('facetLimit')).toBe('1000');
       const offset = Number(url.searchParams.get('facetOffset'));
       return Promise.resolve(
         new Response(
           JSON.stringify({
-            count: 201,
+            count: 1999,
             facets: [
               {
-                field: 'COUNTRY',
-                counts: Array.from({ length: 201 }, (_, i) => ({
+                field: 'RECORDED_BY',
+                counts: Array.from({ length: 1999 }, (_, i) => ({
                   name: `Bucket ${i}`,
                   count: 1,
-                })).slice(offset, offset + 101),
+                })).slice(offset, offset + 1000),
               },
             ],
           }),
@@ -284,24 +425,24 @@ describe('read limit contract', () => {
     });
     vi.stubGlobal('fetch', fetch);
     for (const [offset, length, more] of [
-      [0, 100, true],
-      [100, 100, true],
-      [200, 1, false],
-      [300, 0, false],
+      [0, 999, true],
+      [999, 999, true],
+      [1998, 1, false],
+      [2997, 0, false],
     ] as const) {
       const result = await runToolContract(gbifOccurrenceFacets, {
-        facet: 'COUNTRY',
-        facetLimit: 101,
+        facet: 'RECORDED_BY',
+        facetLimit: 1000,
         facetOffset: offset,
       });
       expect(result.isError).not.toBe(true);
       expect(result.structuredContent?.counts).toHaveLength(length);
       expect(result.structuredContent?.truncated).toBe(more ? true : undefined);
-      expect(result.structuredContent?.facetLimit).toBe(100);
-      expect(result.structuredContent?.notice).toContain('requested 101; applied 100');
+      expect(result.structuredContent?.facetLimit).toBe(999);
+      expect(result.structuredContent?.notice).toContain('requested 1000; applied 999');
       expect(result.structuredContent?.notice).toContain('Absence records');
-      if (more) expect(result.structuredContent?.notice).toContain(`facetOffset ${offset + 100}`);
-      expect(JSON.stringify(result.content)).toContain('requested 101; applied 100');
+      if (more) expect(result.structuredContent?.notice).toContain(`facetOffset ${offset + 999}`);
+      expect(JSON.stringify(result.content)).toContain('requested 1000; applied 999');
     }
   });
   it('reaches the final full page without skipping or repeating a bucket', async () => {
@@ -311,11 +452,11 @@ describe('read limit contract', () => {
       const limit = Number(query.get('facetLimit'));
       expect(offset).toBeLessThanOrEqual(10_000);
       return Response.json({
-        count: 10_101,
+        count: 11_000,
         facets: [
           {
             field: 'SPECIES_KEY',
-            counts: Array.from({ length: Math.min(limit, 10_101 - offset) }, (_, index) => ({
+            counts: Array.from({ length: Math.min(limit, 11_000 - offset) }, (_, index) => ({
               name: String(offset + index),
               count: 1,
             })),
@@ -327,8 +468,8 @@ describe('read limit contract', () => {
     const seen: string[] = [];
     for (const [offset, limit, continuation] of [
       [9_850, 100, 'facetOffset 9950 and facetLimit 50'],
-      [9_950, 50, 'facetOffset 10000 and facetLimit 100'],
-      [10_000, 100, 'no later page can be fetched'],
+      [9_950, 50, 'facetOffset 10000 and facetLimit 999'],
+      [10_000, 999, 'no later page can be fetched'],
     ] as const) {
       const page = await runToolContract(gbifOccurrenceFacets, {
         facet: 'SPECIES_KEY',
@@ -343,7 +484,7 @@ describe('read limit contract', () => {
       expect(counts).toHaveLength(limit);
       seen.push(...counts.map((bucket) => bucket.name));
     }
-    expect(seen).toEqual(Array.from({ length: 250 }, (_, index) => String(9_850 + index)));
+    expect(seen).toEqual(Array.from({ length: 1149 }, (_, index) => String(9_850 + index)));
     expect(fetch).toHaveBeenCalledTimes(3);
   });
   it('keeps contact totals and count-degradation disclosure with the clamp', async () => {

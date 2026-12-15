@@ -5,6 +5,7 @@
 
 import { type Context, z } from '@cyanheads/mcp-ts-core';
 import { markdownLink } from '@cyanheads/mcp-ts-core/utils';
+import { getServerConfig } from '@/config/server-config.js';
 import { getGbifService } from '@/services/gbif/gbif-service.js';
 import {
   BASIS_OF_RECORD_VALUES,
@@ -12,6 +13,7 @@ import {
   type ChecklistKey,
   COL_XR_CHECKLIST_KEY,
   ESTABLISHMENT_MEANS_VALUES,
+  IUCN_RED_LIST_CATEGORY_VALUES,
   LICENSE_VALUES,
   MEDIA_TYPE_VALUES,
   OCCURRENCE_FILTER_KEYS,
@@ -27,6 +29,20 @@ import {
 } from '@/services/gbif/types.js';
 import { countryValue } from './country-filters.js';
 
+/** After schema validation only optional text filters can be empty. Preserve array members and whitespace for validation. */
+export function omitEmptyFilters<T extends object>(input: T): T {
+  const filters = { ...input };
+  for (const key in filters) {
+    if (filters[key] === '') delete filters[key];
+  }
+  return filters;
+}
+
+/** Preserve padding and report blank required names at their original input path. */
+export const scientificNameInput = z
+  .string()
+  .refine((name) => name.trim() !== '', 'Provide a nonblank scientific name.');
+
 /**
  * The biological filters as an occurrence tool parses them: GBIF's own filter set,
  * with `occurrenceStatus` widened to this server's `ANY` sentinel, and `typeStatus`
@@ -38,8 +54,8 @@ export type OccurrenceFilterInput = Omit<
   'occurrenceStatus' | 'typeStatus' | 'establishmentMeans'
 > & {
   occurrenceStatus: OccurrenceStatusFilter;
-  typeStatus?: string | undefined;
-  establishmentMeans?: string | undefined;
+  typeStatus?: string | string[] | undefined;
+  establishmentMeans?: string | string[] | undefined;
 };
 
 /** Filter echo shared by occurrence search, count and facets on both response surfaces. */
@@ -94,6 +110,10 @@ const foldConcepts = <T extends string>(concepts: readonly T[]): ReadonlyMap<str
   new Map(concepts.map((concept) => [concept.toLowerCase(), concept]));
 const TYPE_STATUS_CONCEPTS = foldConcepts(TYPE_STATUS_VALUES);
 const ESTABLISHMENT_MEANS_CONCEPTS = foldConcepts(ESTABLISHMENT_MEANS_VALUES);
+const CONCEPT_FILTERS = [
+  ['typeStatus', 'TypeStatus', TYPE_STATUS_CONCEPTS],
+  ['establishmentMeans', 'EstablishmentMeans', ESTABLISHMENT_MEANS_CONCEPTS],
+] as const;
 
 /**
  * The concept a caller's value names: matched ignoring case and surrounding
@@ -107,15 +127,18 @@ const conceptOf = <T extends string>(concepts: ReadonlyMap<string, T>, value: st
  * `conceptOf` for a value `occurrenceFilterViolation` already passed. Dropping an
  * unmatched one would send no filter and widen the query, so it throws instead.
  */
-function knownConcept<T extends string>(
+function knownConcepts<T extends string>(
   concepts: ReadonlyMap<string, T>,
   field: string,
-  value: string,
-): T {
-  const concept = conceptOf(concepts, value);
-  if (concept === undefined)
-    throw new Error(`${field} "${value}" reached the filter set unchecked.`);
-  return concept;
+  value: string | string[],
+): T | T[] {
+  const resolve = (member: string) => {
+    const concept = conceptOf(concepts, member);
+    if (concept === undefined)
+      throw new Error(`${field} "${member}" reached the filter set unchecked.`);
+    return concept;
+  };
+  return Array.isArray(value) ? value.map(resolve) : resolve(value);
 }
 
 /** The supplied `typeStatus` and `establishmentMeans`, each as the concept it names. */
@@ -128,10 +151,10 @@ function occurrenceConcepts({
 > {
   return {
     ...(typeStatus !== undefined && {
-      typeStatus: knownConcept(TYPE_STATUS_CONCEPTS, 'typeStatus', typeStatus),
+      typeStatus: knownConcepts(TYPE_STATUS_CONCEPTS, 'typeStatus', typeStatus),
     }),
     ...(establishmentMeans !== undefined && {
-      establishmentMeans: knownConcept(
+      establishmentMeans: knownConcepts(
         ESTABLISHMENT_MEANS_CONCEPTS,
         'establishmentMeans',
         establishmentMeans,
@@ -281,15 +304,8 @@ export function isColTaxonKey(value: string): boolean {
  * hint rides along, and one check serves all three so no tool guards a filter the
  * others let through.
  *
- * Checked on presence, not on a non-blank value: `/occurrence/search` ignores a
- * parameter given with no value and answers the unfiltered scope, so a blank or
- * whitespace-only filter is rejected rather than silently widening the query.
- *
- * datasetKey is checked whenever present. A malformed key fails here instead of as
- * a bare upstream 400 that costs a round trip and the retry budget, and the empty
- * string — which draws no error at all, `?datasetKey=` answering with the whole
- * unfiltered scope — fails the same way. Letter case stays unchecked: this route
- * resolves a key either way, unlike `/dataset/search`'s two organization filters.
+ * Call after omitEmptyFilters. Whitespace and blank array members remain invalid.
+ * UUIDs can use either case on this route, unlike the two dataset organization filters.
  *
  * gadmGid is checked against the GID alphabet because GBIF matches a GID exactly
  * and case-sensitively and answers any other form — `esp.1_1`, a place name, a
@@ -316,7 +332,8 @@ export function isColTaxonKey(value: string): boolean {
  * single key does — GBIF ORs the members, and a bad one adds nothing to the union
  * rather than erroring. A blank member is named by its position (`checklistTaxonKey[1]`),
  * any other by its value, and the pairing names the first member of either key
- * filter. The members of the other array filters are checked by the schema.
+ * filter. A bad concept names its position too, since GBIF would silently
+ * leave it out of a union. Enum members are checked by the schema.
  */
 export function occurrenceFilterViolation(
   input: Omit<OccurrenceFilterInput, 'occurrenceStatus'>,
@@ -341,14 +358,9 @@ export function occurrenceFilterViolation(
     recordedBy: input.recordedBy,
     typeStatus: input.typeStatus,
     establishmentMeans: input.establishmentMeans,
-    ...(Array.isArray(input.checklistTaxonKey)
-      ? Object.fromEntries(
-          input.checklistTaxonKey.map((key, i) => [`checklistTaxonKey[${i}]`, key]),
-        )
-      : { checklistTaxonKey: input.checklistTaxonKey }),
+    checklistTaxonKey: input.checklistTaxonKey,
   });
-  if (blank)
-    return `${blank} was supplied blank. Omit the field to leave it unfiltered — a blank value is not a way to skip a filter.`;
+  if (blank) return `${blank} was supplied blank. Omit the field or supply a nonblank value.`;
   for (const field of BARE_STAR_FIELDS) {
     const value = input[field];
     const star = typeof value === 'string' ? bareStarViolation(field, value) : undefined;
@@ -373,18 +385,21 @@ export function occurrenceFilterViolation(
   if (badColKey !== undefined)
     return `checklistTaxonKey "${badColKey}" is not a Catalogue of Life key: a key holds only uppercase letters and digits (3WSJV, 8288), and GBIF matches it case-sensitively, so a lowercase form matches nothing.`;
   const colChecklist = input.checklistKey === COL_XR_CHECKLIST_KEY;
-  const [taxonKey] = [input.taxonKey ?? []].flat();
+  const taxonKey = Array.isArray(input.taxonKey) ? input.taxonKey[0] : input.taxonKey;
   if (colChecklist && taxonKey !== undefined)
     return `taxonKey ${taxonKey} is a Backbone key, but checklistKey ${COL_XR_CHECKLIST_KEY} makes GBIF read taxonKey as a Catalogue of Life key, where a Backbone key matches nothing or an unrelated taxon. Pass the Catalogue of Life key as checklistTaxonKey instead, or omit checklistKey to scope by the Backbone taxonKey.`;
   if (!colChecklist && colKeys[0] !== undefined)
     return `checklistTaxonKey "${colKeys[0]}" is a Catalogue of Life key, so it needs checklistKey ${COL_XR_CHECKLIST_KEY}: under the Backbone, the default, GBIF reads it as a Backbone key and matches nothing or an unrelated taxon. Set checklistKey to ${COL_XR_CHECKLIST_KEY}, or pass a Backbone key as taxonKey instead.`;
-  if (input.typeStatus !== undefined && !conceptOf(TYPE_STATUS_CONCEPTS, input.typeStatus))
-    return `typeStatus "${input.typeStatus}" names no concept in GBIF's TypeStatus vocabulary, and GBIF would match it against nothing. Use one of ${TYPE_STATUS_VALUES.join(', ')} — letter case does not matter.`;
-  if (
-    input.establishmentMeans !== undefined &&
-    !conceptOf(ESTABLISHMENT_MEANS_CONCEPTS, input.establishmentMeans)
-  )
-    return `establishmentMeans "${input.establishmentMeans}" names no concept in GBIF's EstablishmentMeans vocabulary, and GBIF would match it against nothing. Use one of ${ESTABLISHMENT_MEANS_VALUES.join(', ')} — letter case does not matter.`;
+  for (const [field, vocabulary, concepts] of CONCEPT_FILTERS) {
+    const value = input[field];
+    if (value === undefined) continue;
+    const members = Array.isArray(value) ? value : [value];
+    for (const [index, member] of members.entries()) {
+      if (conceptOf(concepts, member)) continue;
+      const path = Array.isArray(value) ? `${field}[${index}]` : field;
+      return `${path} "${member}" names no concept in GBIF's ${vocabulary} vocabulary, and GBIF would match it against nothing. Use one of ${[...concepts.values()].join(', ')} — letter case does not matter.`;
+    }
+  }
   return;
 }
 
@@ -393,8 +408,7 @@ export function occurrenceFilterViolation(
  * repeated parameter, which GBIF ORs: `["ES", "PT"]` covers both countries. Each
  * member passes the check a single value passes. An empty array is refused, since
  * it would send no parameter and GBIF would answer the unfiltered scope. `maxItems`
- * bounds a filter whose members could reach GBIF's URL ceiling, past which it answers
- * HTTP 400 (218 seven-digit taxon keys fit, 219 do not). A fresh member per use keeps
+ * bounds a union without ever truncating it. A fresh member per use keeps
  * the emitted JSON Schema inline.
  */
 function oneOrMany<T extends z.ZodType>(member: () => T, maxItems?: number) {
@@ -414,9 +428,6 @@ export const countryFilter = () => oneOrMany(() => countryValue);
 export const IUCN_CATEGORY_NOTICE =
   'GBIF applies iucnRedListCategory to the category indexed on each record. A record matched to a synonym can carry NE (Not Evaluated) even when its accepted species has a listed category. For a known species, use its accepted taxonKey, or checklistTaxonKey with the same Catalogue of Life checklistKey, and omit iucnRedListCategory to include synonym records.';
 
-/** Shared filter description keeping the upstream vocabulary visible. */
-export const IUCN_CATEGORY_FILTER_DESCRIPTION = `${IUCN_CATEGORY_NOTICE} Categories: CR Critically Endangered, EN Endangered, VU Vulnerable, NT Near Threatened, LC Least Concern, DD Data Deficient, EX Extinct, EW Extinct in the Wild, CD Conservation Dependent, NE Not Evaluated.`;
-
 /** `basisOfRecord` on the occurrence tools: one term, or a non-empty array of them. */
 export const basisOfRecordFilter = () => oneOrMany(() => z.enum(BASIS_OF_RECORD_VALUES));
 
@@ -435,14 +446,17 @@ function spelledNumber(value: unknown): unknown {
   return Number.isFinite(number) && String(number) === trimmed ? number : value;
 }
 
+/** Strict deployments retain the original bound for both taxonomies. */
+export const TAXON_KEY_LIMIT = getServerConfig().clampReadLimits ? 1000 : 100;
+
 /**
- * `taxonKey` on the occurrence tools: one Backbone key, or an array of 1–100 of them.
+ * `taxonKey` on the occurrence tools: one Backbone key, or a bounded array.
  * A key spelled as text, alone or as a member, is read as the key.
  */
 export const taxonKeyFilter = () =>
   z.preprocess(
     (value) => (Array.isArray(value) ? value.map(spelledNumber) : spelledNumber(value)),
-    oneOrMany(() => z.number().int().nonnegative(), 100),
+    oneOrMany(() => z.number().int().nonnegative(), TAXON_KEY_LIMIT),
   );
 
 /**
@@ -452,58 +466,69 @@ export const taxonKeyFilter = () =>
  */
 export function sharedOccurrenceFilterFields() {
   return {
+    isInCluster: z
+      .boolean()
+      .optional()
+      .describe(
+        'True selects only GBIF cluster members. False excludes every member without keeping a representative. Omit for both. Records carry no cluster identifier. Inspect candidate links with includeRelated on gbif_get_occurrence.',
+      ),
+    iucnRedListCategory: oneOrMany(() => z.enum(IUCN_RED_LIST_CATEGORY_VALUES))
+      .optional()
+      .describe(
+        `${IUCN_CATEGORY_NOTICE} Pass one category or an array matching any member. Categories: CR Critically Endangered, EN Endangered, VU Vulnerable, NT Near Threatened, LC Least Concern, DD Data Deficient, EX Extinct, EW Extinct in the Wild, CD Conservation Dependent, NE Not Evaluated.`,
+      ),
     checklistKey: z
       .enum(CHECKLIST_KEY_VALUES)
       .optional()
       .describe(
-        'Taxonomy taxon keys are read in, both in this scope and in KINGDOM_KEY through SPECIES_KEY facet buckets. Omitted, or d7dddbf4-2cf0-4f39-9b2a-bb099caae36c, is the GBIF Backbone, whose integer keys taxonKey takes; GBIF no longer updates it. 7ddf754f-d193-4cc9-b351-99906754a03b is the Catalogue of Life eXtended Release, the taxonomy GBIF now maintains: scope by one of its keys with checklistTaxonKey, which requires this value, and taxonKey is rejected under it. Supplying either value also leaves out the records GBIF has not matched to a taxon in that checklist, which a call with no checklistKey keeps. Records keep their Backbone taxonKey either way.',
+        'Taxonomy taxon keys are read in, both in this scope and in KINGDOM_KEY through SPECIES_KEY facet buckets. Omitted, or d7dddbf4-2cf0-4f39-9b2a-bb099caae36c, is the GBIF Backbone, whose integer keys taxonKey takes; GBIF no longer updates it. 7ddf754f-d193-4cc9-b351-99906754a03b is the Catalogue of Life eXtended Release, the taxonomy GBIF now maintains: scope by one of its keys with checklistTaxonKey, which requires this value, and taxonKey is rejected under it. Supplying either value also leaves out the records GBIF has not matched to a taxon in that checklist, which a call with no checklistKey keeps. Search rows keep their Backbone taxonKey and add checklistTaxon when the Catalogue of Life is selected and the record has that classification.',
       ),
-    checklistTaxonKey: oneOrMany(() => z.string(), 100)
+    checklistTaxonKey: oneOrMany(() => z.string(), TAXON_KEY_LIMIT)
       .optional()
       .describe(
-        'Catalogue of Life taxon key, such as 3WSJV (Lynx pardinus), to scope to that taxon and every descendant, or an array of up to 100 keys to scope to any of them — the checklistTaxonKey gbif_match_species or gbif_bulk_match_species returns under the same checklistKey, or a KINGDOM_KEY through SPECIES_KEY bucket of gbif_occurrence_facets under it. Requires checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b, and goes to GBIF as its taxonKey. Uppercase letters and digits only, matched case-sensitively; a digit-only key such as 8288 (the genus Tringa) is not the Backbone taxonKey of the same spelling, which names an unrelated taxon. Omit the field to leave it unfiltered — a blank or whitespace-only value, alone or as a member, and an empty array are rejected rather than dropped, because GBIF answers one with the unfiltered scope.',
+        `Catalogue of Life taxon key, such as 3WSJV (Lynx pardinus), to scope to that taxon and every descendant, or an array of up to ${TAXON_KEY_LIMIT} keys to scope to any of them — the checklistTaxonKey gbif_match_species or gbif_bulk_match_species returns under the same checklistKey, or a KINGDOM_KEY through SPECIES_KEY bucket of gbif_occurrence_facets under it. Requires checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b, and goes to GBIF as its taxonKey. Uppercase letters and digits only, matched case-sensitively; a digit-only key such as 8288 (the genus Tringa) is not the Backbone taxonKey of the same spelling, which names an unrelated taxon. An empty string leaves this filter unset. Whitespace, empty arrays and blank array members are invalid.`,
       ),
     decimalLatitude: z
       .string()
       .optional()
       .describe(
-        'Latitude in decimal degrees (WGS84) as a range "min,max", both ends inclusive (e.g. "47.0,48.5"); pair it with a decimalLongitude range for a bounding box. A value without a comma is not a range: GBIF matches only records at exactly that latitude, so "38" is not "around 38". All supplied spatial filters intersect, geometry included. Omit the field to leave latitude unbounded — a blank or whitespace-only value is rejected rather than dropped, because GBIF answers one with the unfiltered scope.',
+        'Latitude in decimal degrees (WGS84) as a range "min,max", both ends inclusive (e.g. "47.0,48.5"); pair it with a decimalLongitude range for a bounding box. A value without a comma is not a range: GBIF matches only records at exactly that latitude, so "38" is not "around 38". All supplied spatial filters intersect, geometry included. An empty string leaves this filter unset. Whitespace alone is invalid.',
       ),
     decimalLongitude: z
       .string()
       .optional()
       .describe(
-        'Longitude in decimal degrees (WGS84) as a range "min,max", both ends inclusive (e.g. "8.0,9.5"); pair it with a decimalLatitude range for a bounding box. A value without a comma is not a range: GBIF matches only records at exactly that longitude, so "-3" is not "around -3". All supplied spatial filters intersect, geometry included. Omit the field to leave longitude unbounded — a blank or whitespace-only value is rejected rather than dropped, because GBIF answers one with the unfiltered scope.',
+        'Longitude in decimal degrees (WGS84) as a range "min,max", both ends inclusive (e.g. "8.0,9.5"); pair it with a decimalLatitude range for a bounding box. A value without a comma is not a range: GBIF matches only records at exactly that longitude, so "-3" is not "around -3". All supplied spatial filters intersect, geometry included. An empty string leaves this filter unset. Whitespace alone is invalid.',
       ),
     coordinateUncertaintyInMeters: z
       .string()
       .optional()
       .describe(
-        'Coordinate uncertainty in meters as a range "min,max", both ends inclusive, where "*" may stand for one open end: "0,1000" or "*,1000" keeps records placed to within 1 km. A value without a comma is not an upper bound: GBIF matches only records whose uncertainty is exactly that value, so "1000" is not "within 1 km". Omit the field to accept any uncertainty — a blank or whitespace-only value is rejected rather than dropped, because GBIF answers one with the unfiltered scope.',
+        'Coordinate uncertainty in meters as a range "min,max", both ends inclusive, where "*" may stand for one open end: "0,1000" or "*,1000" keeps records placed to within 1 km. A value without a comma is not an upper bound: GBIF matches only records whose uncertainty is exactly that value, so "1000" is not "within 1 km". An empty string leaves this filter unset. Whitespace alone is invalid.',
       ),
     geoDistance: z
       .string()
       .optional()
       .describe(
-        'Circle around a point as "latitude,longitude,distance": latitude first, both in decimal degrees (WGS84), then a distance ending in a lowercase km or m ("38.17,-3.95,25km" keeps records within 25 km; "38.17,-3.95,25000m" is the same circle). The unit is required, because GBIF reads a distance with no unit as meters, so "38.17,-3.95,25" would be a 25 m circle; any other form is rejected. All supplied spatial filters intersect, geometry and the latitude and longitude ranges included. Omit the field to leave it unfiltered — a blank or whitespace-only value is rejected rather than dropped, because GBIF answers one with the unfiltered scope.',
+        'Circle around a point as "latitude,longitude,distance": latitude first, both in decimal degrees (WGS84), then a distance ending in a lowercase km or m ("38.17,-3.95,25km" keeps records within 25 km; "38.17,-3.95,25000m" is the same circle). The unit is required, because GBIF reads a distance with no unit as meters, so "38.17,-3.95,25" would be a 25 m circle; any other form is rejected. All supplied spatial filters intersect, geometry and the latitude and longitude ranges included. An empty string leaves this filter unset. Whitespace alone is invalid.',
       ),
     elevation: z
       .string()
       .optional()
       .describe(
-        'Elevation in meters as a range "min,max", both ends inclusive, where "*" may stand for one open end ("2000,*" keeps 2,000 m and above); negatives and decimals are accepted. A value without a comma is not a bound: GBIF matches only records at exactly that elevation, so "2000" is not "2,000 m and above". Any value, "*,*" included, drops records that carry no elevation. Omit the field to leave it unfiltered — a blank or whitespace-only value is rejected rather than dropped, because GBIF answers one with the unfiltered scope.',
+        'Elevation in meters as a range "min,max", both ends inclusive, where "*" may stand for one open end ("2000,*" keeps 2,000 m and above); negatives and decimals are accepted. A value without a comma is not a bound: GBIF matches only records at exactly that elevation, so "2000" is not "2,000 m and above". Any value, "*,*" included, drops records that carry no elevation. An empty string leaves this filter unset. Whitespace alone is invalid.',
       ),
     depth: z
       .string()
       .optional()
       .describe(
-        'Depth in meters below the local surface as a range "min,max", both ends inclusive, where "*" may stand for one open end ("200,*" keeps 200 m and deeper); negatives and decimals are accepted. A value without a comma is not a bound: GBIF matches only records at exactly that depth, so "200" is not "200 m and deeper". Any value, "*,*" included, drops records that carry no depth. Omit the field to leave it unfiltered — a blank or whitespace-only value is rejected rather than dropped, because GBIF answers one with the unfiltered scope.',
+        'Depth in meters below the local surface as a range "min,max", both ends inclusive, where "*" may stand for one open end ("200,*" keeps 200 m and deeper); negatives and decimals are accepted. A value without a comma is not a bound: GBIF matches only records at exactly that depth, so "200" is not "200 m and deeper". Any value, "*,*" included, drops records that carry no depth. An empty string leaves this filter unset. Whitespace alone is invalid.',
       ),
     year: z
       .string()
       .optional()
       .describe(
-        'Observation year as one year ("2024") or a range "min,max", both ends inclusive ("2020,2024"), where "*" may stand for one open end: "*,1990" keeps 1990 and earlier, "2020,*" 2020 and later. Any value, "*,*" included, drops records that carry no year. Omit the field to leave it unfiltered — a blank or whitespace-only value is rejected rather than dropped, because GBIF answers one with the unfiltered scope.',
+        'Observation year as one year ("2024") or a range "min,max", both ends inclusive ("2020,2024"), where "*" may stand for one open end: "*,1990" keeps 1990 and earlier, "2020,*" 2020 and later. Any value, "*,*" included, drops records that carry no year. An empty string leaves this filter unset. Whitespace alone is invalid.',
       ),
     month: z
       .preprocess(
@@ -515,54 +540,53 @@ export function sharedOccurrenceFilterFields() {
             .min(1)
             .max(12)
             .describe('One calendar month, 1 (January) to 12 (December).'),
-          z.string().describe('One month or a "min,max" month range, as text GBIF reads.'),
+          z.string().describe('One month or a "min,max" month range as text.'),
         ]),
       )
       .optional()
       .describe(
-        'Calendar month: an integer 1–12, or a string holding one month ("3", zero padding optional) or an ascending range "min,max", both ends inclusive ("3,5" for March through May), where "*" may stand for one open end ("*,5", "9,*"). A range cannot wrap past December, so a winter span such as November through February takes two calls, "11,12" and "1,2". Any value, "*,*" included, drops records that carry no month. GBIF reads the string form and rejects a month outside 1–12 or a descending range by name. Omit the field to leave it unfiltered — a blank or whitespace-only value is rejected rather than dropped, because GBIF answers one with the unfiltered scope.',
+        'Calendar month: an integer 1–12, or a string holding one month ("3", zero padding optional) or an ascending range "min,max", both ends inclusive ("3,5" for March through May), where "*" may stand for one open end ("*,5", "9,*"). A range cannot wrap past December, so a winter span such as November through February takes two calls, "11,12" and "1,2". Any value, "*,*" included, drops records that carry no month. A single month such as "13" fails validation before lookup. GBIF rejects ranges with a month outside 1–12 or a descending pair. An empty string leaves this filter unset. Whitespace alone is invalid.',
       ),
     eventDate: z
       .string()
       .optional()
       .describe(
-        'Event date as "YYYY", "YYYY-MM", or "YYYY-MM-DD", each covering its whole period ("2026-03" is all of March 2026), or a range "min,max" of any mix of those, both ends inclusive ("2026-01-01,2026-06-30"; "2025,2026-03"), where "*" may stand for one open end ("2026-01-01,*"). Dates only: GBIF rejects a time of day, a "/" interval, a space beside the comma, an impossible date, and a descending range by name. Any value, "*,*" included, drops records that carry no event date. Omit the field to leave it unfiltered — a blank or whitespace-only value is rejected rather than dropped, because GBIF answers one with the unfiltered scope.',
+        'Event date as "YYYY", "YYYY-MM", or "YYYY-MM-DD", each covering its whole period ("2026-03" is all of March 2026), or a range "min,max" of any mix of those, both ends inclusive ("2026-01-01,2026-06-30"; "2025,2026-03"), where "*" may stand for one open end ("2026-01-01,*"). Dates only: GBIF rejects a time of day, a "/" interval, a space beside the comma, an impossible date, and a descending range by name. Any value, "*,*" included, drops records that carry no event date. An empty string leaves this filter unset. Whitespace alone is invalid.',
       ),
     gadmGid: z
       .string()
       .optional()
       .describe(
-        "GADM administrative-area GID at any level: country (ESP), state or province (ESP.1_1), county or district (ESP.1.5_1), or municipality (ESP.1.6.3_1). GBIF derives a record's GIDs from its coordinates, so records without coordinates match none, and the unit can differ from the verbatim stateProvince the record carries. Matched exactly and case-sensitively, and a GID holds only uppercase letters, digits, dots, and underscores — any other character is rejected. Take one from a GADM_LEVEL_0_GID, GADM_LEVEL_1_GID, GADM_LEVEL_2_GID, or GADM_LEVEL_3_GID facet on gbif_occurrence_facets, or from the gadm field of gbif_get_occurrence; a well-formed GID GBIF does not hold matches zero records rather than erroring. Omit the field to leave it unfiltered — a blank or whitespace-only value is rejected rather than dropped, because GBIF answers one with the unfiltered scope.",
+        "GADM administrative-area GID at any level: country (ESP), state or province (ESP.1_1), county or district (ESP.1.5_1), or municipality (ESP.1.6.3_1). GBIF derives a record's GIDs from its coordinates, so records without coordinates match none, and the unit can differ from the verbatim stateProvince the record carries. Matched exactly and case-sensitively, and a GID holds only uppercase letters, digits, dots, and underscores — any other character is rejected. Take one from a GADM_LEVEL_0_GID, GADM_LEVEL_1_GID, GADM_LEVEL_2_GID, or GADM_LEVEL_3_GID facet on gbif_occurrence_facets, or from the gadm field of gbif_get_occurrence; a well-formed GID GBIF does not hold matches zero records rather than erroring. An empty string leaves this filter unset. Whitespace alone is invalid.",
       ),
     catalogNumber: z
       .string()
       .optional()
       .describe(
-        'Catalog number a collection assigned to the specimen or record (e.g. "L.1592880"), matched as the whole value, case-insensitively. Not unique across collections — one number can name records in several datasets, so pair it with institutionCode or datasetKey to single one out. Omit the field to leave it unfiltered — a blank or whitespace-only value is rejected rather than dropped, because GBIF answers one with the unfiltered scope.',
+        'Catalog number a collection assigned to the specimen or record (e.g. "L.1592880"), matched as the whole value, case-insensitively. Not unique across collections — one number can name records in several datasets, so pair it with institutionCode or datasetKey to single one out. An empty string leaves this filter unset. Whitespace alone is invalid.',
       ),
     institutionCode: z
       .string()
       .optional()
       .describe(
-        'Code of the institution holding the record (e.g. "K", "CLO"), matched as the whole value, case-insensitively — part of a code or of a multi-word code matches nothing. An INSTITUTION_CODE facet on gbif_occurrence_facets lists the codes in a scope, lowercased, and this filter takes them unchanged. Omit the field to leave it unfiltered — a blank or whitespace-only value is rejected rather than dropped, because GBIF answers one with the unfiltered scope.',
+        'Code of the institution holding the record (e.g. "K", "CLO"), matched as the whole value, case-insensitively — part of a code or of a multi-word code matches nothing. An INSTITUTION_CODE facet on gbif_occurrence_facets lists the codes in a scope, lowercased, and this filter takes them unchanged. An empty string leaves this filter unset. Whitespace alone is invalid.',
       ),
     recordedBy: z
       .string()
       .optional()
       .describe(
-        'Collector or observer, matched against each name in the record\'s recordedBy list (GBIF splits it on "|") exactly and case-sensitively: "Charles Darwin" and "charles darwin" differ, and one person written two ways ("Charles Darwin", "Darwin, C.") is two values. Take a value from a RECORDED_BY facet on gbif_occurrence_facets scoped the same way and pass it back unchanged; an unmatched value matches zero records rather than erroring. Omit the field to leave it unfiltered — a blank or whitespace-only value is rejected rather than dropped, because GBIF answers one with the unfiltered scope.',
+        'Collector or observer, matched against each name in the record\'s recordedBy list (GBIF splits it on "|") exactly and case-sensitively: "Charles Darwin" and "charles darwin" differ, and one person written two ways ("Charles Darwin", "Darwin, C.") is two values. Take a value from a RECORDED_BY facet on gbif_occurrence_facets scoped the same way and pass it back unchanged; an unmatched value matches zero records rather than erroring. An empty string leaves this filter unset. Whitespace alone is invalid.',
       ),
-    mediaType: z
-      .enum(MEDIA_TYPE_VALUES)
+    mediaType: oneOrMany(() => z.enum(MEDIA_TYPE_VALUES))
       .optional()
       .describe(
-        'Only records carrying at least one media item of this type: StillImage (photographs, scans), MovingImage (video), Sound (audio), or InteractiveResource. Records without media are excluded when this is set.',
+        'Pass one type or an array. Only records carrying at least one media item of any selected type match: StillImage (photographs, scans), MovingImage (video), Sound (audio), or InteractiveResource. Records without media are excluded when this is set.',
       ),
     publishingOrg: z
       .string()
       .optional()
       .describe(
-        'UUID (8-4-4-4-12 hex) of the GBIF organization that published the records, to scope to what it shares across all its datasets — not the organization whose installation hosts them, and not publishingCountry. Take one from gbif_search_publishers, the publishingOrganizationKey of gbif_get_dataset, a gbif_search_datasets row, gbif_get_occurrence, or a gbif_search_occurrences row, or a PUBLISHING_ORG facet on gbif_occurrence_facets; a well-formed key GBIF does not hold matches zero records. Omit the field to leave it unfiltered — an empty string is rejected rather than read as no filter, because GBIF answers a blank publishingOrg with the unfiltered scope.',
+        'UUID (8-4-4-4-12 hex) of the GBIF organization that published the records, to scope to what it shares across all its datasets — not the organization whose installation hosts them, and not publishingCountry. Take one from gbif_search_publishers, the publishingOrganizationKey of gbif_get_dataset, a gbif_search_datasets row, gbif_get_occurrence, or a gbif_search_occurrences row, or a PUBLISHING_ORG facet on gbif_occurrence_facets; a well-formed key GBIF does not hold matches zero records. An empty string leaves this filter unset. Whitespace alone is invalid.',
       ),
     hasGeospatialIssue: z
       .boolean()
@@ -570,23 +594,20 @@ export function sharedOccurrenceFilterFields() {
       .describe(
         'True keeps only records GBIF flagged with a spatial issue when interpreting them — zero coordinates, coordinates out of range, or coordinates outside the stated country, for example; false keeps only records with no such flag. GBIF often drops the coordinates of a flagged record, and a record without coordinates can carry either value, so for records to map pair false with hasCoordinate true. Omit for both.',
       ),
-    typeStatus: z
-      .string()
+    typeStatus: oneOrMany(() => z.string())
       .optional()
       .describe(
-        "Nomenclatural type status of a specimen — a concept from GBIF's TypeStatus vocabulary such as Holotype, Isotype, Lectotype, Paratype, Syntype, Neotype, Type, or NotAType. Matched ignoring case and surrounding whitespace, then sent and echoed in scope in GBIF's own spelling; a value naming no concept is rejected with the full list. A concept also matches every narrower one — Type covers every kind of type, Lectotype covers Isolectotype — and a TYPE_STATUS facet on gbif_occurrence_facets lists the concepts in a scope. Omit the field to leave it unfiltered — a blank or whitespace-only value is rejected rather than dropped, because GBIF answers one with the unfiltered scope.",
+        "Nomenclatural type status of a specimen — a concept from GBIF's TypeStatus vocabulary such as Holotype, Isotype, Lectotype, Paratype, Syntype, Neotype, Type, or NotAType. Matched ignoring case and surrounding whitespace, then sent and echoed in scope in GBIF's own spelling; a value naming no concept is rejected with the full list. A concept also matches every narrower one — Type covers every kind of type, Lectotype covers Isolectotype — and a TYPE_STATUS facet on gbif_occurrence_facets lists the concepts in a scope. Pass one concept or an array matching any member. An empty scalar string leaves this filter unset. Blank array members are invalid. Whitespace alone is invalid.",
       ),
-    establishmentMeans: z
-      .string()
+    establishmentMeans: oneOrMany(() => z.string())
       .optional()
       .describe(
-        "How the organism came to be where it was recorded — a concept from GBIF's EstablishmentMeans vocabulary: native, nativeEndemic, nativeReintroduced, introduced, introducedAssistedColonisation, uncertain, or vagrant. Matched ignoring case and surrounding whitespace, then sent and echoed in scope in GBIF's own spelling; any other value is rejected. A concept also matches its narrower ones: native covers nativeEndemic and nativeReintroduced, and introduced covers introducedAssistedColonisation. Most records state none and match no value. Omit the field to leave it unfiltered — a blank or whitespace-only value is rejected rather than dropped, because GBIF answers one with the unfiltered scope.",
+        "How the organism came to be where it was recorded — a concept from GBIF's EstablishmentMeans vocabulary: native, nativeEndemic, nativeReintroduced, introduced, introducedAssistedColonisation, uncertain, or vagrant. Matched ignoring case and surrounding whitespace, then sent and echoed in scope in GBIF's own spelling; any other value is rejected. A concept also matches its narrower ones: native covers nativeEndemic and nativeReintroduced, and introduced covers introducedAssistedColonisation. Most records state none and match no value. Pass one concept or an array matching any member. An empty scalar string leaves this filter unset. Blank array members are invalid. Whitespace alone is invalid.",
       ),
-    license: z
-      .enum(LICENSE_VALUES)
+    license: oneOrMany(() => z.enum(LICENSE_VALUES))
       .optional()
       .describe(
-        'License the record is published under, as its GBIF code: CC0_1_0, CC_BY_4_0, or CC_BY_NC_4_0 — every record carries one of the three. A record states its license as a Creative Commons URL instead (http://creativecommons.org/licenses/by/4.0/legalcode for CC_BY_4_0), which this filter does not take.',
+        'License the record is published under, as one GBIF code or an array matching any of these codes: CC0_1_0, CC_BY_4_0, or CC_BY_NC_4_0 — every record carries one of the three. A record states its license as a Creative Commons URL instead (http://creativecommons.org/licenses/by/4.0/legalcode for CC_BY_4_0), which this filter does not take.',
       ),
   };
 }
@@ -615,26 +636,26 @@ export function isGbifUuid(value: string): boolean {
  * Name of the first filter in `filters` supplied with no non-whitespace content,
  * or `undefined` when every supplied value carries some. Keys are checked in
  * declaration order, so the reported field is stable for a given input.
- *
- * A blank value is named here rather than dropped, because GBIF answers a dropped
- * filter with the unfiltered scope: the caller that supplied a filter would get the
- * answer to a wider question with nothing in the response saying so. Every other
- * value is forwarded byte-identically — untrimmed, since GBIF trims a padded value
- * itself and normalizing one here would hide a caller-side defect.
- *
- * A blank is rejected rather than dropped even where the upstream answer is not
- * the unfiltered scope. `/dataset/search?q=` returns all 123,527 datasets while
- * `?q=%20%20` returns none: one space flips the answer between the whole index
- * and nothing, and no caller can predict which they will get. Neither is the
- * search that was asked for.
  */
-export function firstBlankFilter(
-  filters: Readonly<Record<string, string | undefined>>,
+function firstBlankFilter(
+  filters: Readonly<Record<string, string | string[] | undefined>>,
 ): string | undefined {
   for (const [field, value] of Object.entries(filters)) {
-    if (value !== undefined && value.trim() === '') return field;
+    if (Array.isArray(value)) {
+      const index = value.findIndex((member) => member.trim() === '');
+      if (index !== -1) return `${field}[${index}]`;
+    } else if (value !== undefined && value.trim() === '') return field;
   }
   return;
+}
+
+/** Check optional scalar text after omitEmptyFilters removes untouched form fields. */
+export function blankTextFilterViolation(
+  filters: Readonly<Record<string, string | undefined>>,
+): string | undefined {
+  const field = firstBlankFilter(filters);
+  if (!field) return;
+  return `${field} was supplied blank. An empty string leaves this filter unset. Whitespace alone is invalid.`;
 }
 
 /**
@@ -913,6 +934,8 @@ export type MatchedTaxon = {
   acceptedName?: string;
   /** The accepted taxon's classification at the seven principal ranks. */
   classification: { [R in ClassificationRank]?: string };
+  /** Catalogue of Life can carry the caller's kingdom hint at DOMAIN instead. */
+  domain?: string;
   /** Backbone rank keys; empty under the Catalogue of Life, whose rank keys are not surfaced. */
   classificationKeys: { [R in ClassificationRank as `${R}Key`]?: number };
 };
@@ -992,6 +1015,7 @@ export function fromChecklistMatch(raw: RawChecklistSpeciesMatch): SpeciesMatch 
   const matched = usage.key;
   const value = acceptedUsage?.key ?? matched;
   const acceptedName = value === matched ? undefined : (acceptedUsage?.canonicalName ?? undefined);
+  const domain = raw.classification?.find((node) => node.rank === 'DOMAIN')?.name;
   return {
     kind: 'match',
     taxon: {
@@ -1002,6 +1026,7 @@ export function fromChecklistMatch(raw: RawChecklistSpeciesMatch): SpeciesMatch 
       canonicalName: usage.canonicalName ?? undefined,
       rank: usage.rank ?? undefined,
       status: usage.status ?? undefined,
+      ...(domain && { domain }),
       ...(acceptedName !== undefined && { acceptedName }),
       classification: Object.fromEntries(
         CLASSIFICATION_RANKS.flatMap((r) => {
@@ -1028,6 +1053,20 @@ export async function matchName(
   return checklistKey === COL_XR_CHECKLIST_KEY
     ? fromChecklistMatch(await gbif.matchChecklistSpecies({ ...params, checklistKey }, ctx))
     : fromBackboneMatch(await gbif.matchSpecies(params, ctx));
+}
+
+/** A kingdom hint can disagree with even a strict exact match. A missing kingdom proves nothing. */
+export function kingdomMismatch(
+  requested: string | undefined,
+  kingdom: string | undefined,
+  domain?: string,
+): string | undefined {
+  const hint = requested?.trim().toLowerCase();
+  const actual = kingdom?.trim();
+  if (!hint || !actual || actual.toLowerCase() === hint || domain?.trim().toLowerCase() === hint) {
+    return;
+  }
+  return `Kingdom mismatch. GBIF returned ${actual}, which differs from the supplied kingdom. Check the kingdom before using this result.`;
 }
 
 /** The output fields carrying a match's keys, named for the checklist that answered. */
@@ -1062,7 +1101,10 @@ export function matchKeyFields(key: MatchKey) {
  */
 export function higherRankNote(
   name: string,
-  match: Pick<MatchedTaxon, 'key' | 'rank' | 'canonicalName' | 'acceptedName'>,
+  match: Pick<MatchedTaxon, 'key' | 'acceptedName'> & {
+    rank?: string | null | undefined;
+    canonicalName?: string | null | undefined;
+  },
 ): string {
   const { key, rank, canonicalName, acceptedName } = match;
   const taxon =

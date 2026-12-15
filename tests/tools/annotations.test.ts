@@ -1,3 +1,5 @@
+/// <reference types="vite/client" />
+
 /**
  * @fileoverview Annotation conformance across the tool surface. Every tool here
  * issues a live request to api.gbif.org, so every one is an open-world tool.

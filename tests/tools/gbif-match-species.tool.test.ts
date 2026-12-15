@@ -3,10 +3,11 @@
  * @module tests/tools/gbif-match-species.tool.test
  */
 
-import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { gbifMatchSpecies } from '@/mcp-server/tools/definitions/gbif-match-species.tool.js';
 import { higherRankNote } from '@/mcp-server/tools/utils.js';
+import { firstText, runToolContract } from '../helpers/tool-contract.js';
 
 /** What a Catalogue of Life key reaches on the occurrence tools (#90). */
 const COL_REACH =
@@ -437,6 +438,71 @@ describe('gbifMatchSpecies', () => {
     } as never);
   });
 
+  it('keeps a strict kingdom conflict as no_match', async () => {
+    mockMatchSpecies.mockResolvedValueOnce({ matchType: 'NONE' });
+    const result = await runToolContract(gbifMatchSpecies, {
+      name: 'Parus major',
+      kingdom: 'Fungi',
+      strict: true,
+    });
+    expect(result.structuredContent?.error?.data).toMatchObject({ reason: 'no_match' });
+    expect(textOf(result.content)).toContain('Parus major');
+  });
+
+  it.each([' BACTERIA ', 'pseudomonadati'])('accepts the domain or kingdom %s', async (kingdom) => {
+    mockMatchChecklistSpecies.mockResolvedValueOnce({
+      usage: { key: 'CS33N' },
+      diagnostics: { matchType: 'EXACT' },
+      classification: [
+        { rank: 'DOMAIN', name: 'Bacteria' },
+        { rank: 'KINGDOM', name: 'Pseudomonadati' },
+      ],
+    });
+    const result = await runToolContract(gbifMatchSpecies, {
+      name: 'Escherichia coli',
+      kingdom,
+      checklistKey: COL_XR,
+    });
+    expect(result.structuredContent).toMatchObject({
+      checklistTaxonKey: 'CS33N',
+      kingdom: 'Pseudomonadati',
+    });
+    expect(result.structuredContent).not.toHaveProperty('notice');
+    expect(result.structuredContent).not.toHaveProperty('domain');
+    expect(textOf(result.content)).not.toContain('Kingdom mismatch');
+  });
+
+  it.each([
+    ['Parus major', PARUS_MAJOR, 9705453],
+    ['Nyctea xyzzyqq', NYCTEA_XYZZYQQ, 5959091],
+  ] as const)(
+    'flags a kingdom mismatch on %s alongside any other guidance',
+    async (name, match, key) => {
+      mockMatchSpecies.mockResolvedValueOnce(match);
+      const result = await runToolContract(gbifMatchSpecies, { name, kingdom: 'Fungi' });
+      expect(result.structuredContent?.taxonKey).toBe(key);
+      for (const surface of [String(result.structuredContent?.notice), textOf(result.content)]) {
+        expect(surface).toContain('Kingdom mismatch');
+        expect(surface).toContain('Animalia');
+        if (match.matchType === 'HIGHERRANK') {
+          expect(surface).toContain('HIGHERRANK');
+          expect(surface).toContain('2497867');
+        }
+      }
+    },
+  );
+
+  it('skips the comparison when GBIF omits the kingdom', async () => {
+    mockMatchSpecies.mockResolvedValueOnce({ usageKey: 9705453, matchType: 'EXACT' });
+    const result = await runToolContract(gbifMatchSpecies, {
+      name: 'Parus major',
+      kingdom: 'Fungi',
+    });
+    expect(result.structuredContent?.taxonKey).toBe(9705453);
+    expect(result.structuredContent).not.toHaveProperty('notice');
+    expect(textOf(result.content)).not.toContain('Kingdom mismatch');
+  });
+
   it('returns matched taxon for a known species', async () => {
     mockMatchSpecies.mockResolvedValue({
       usageKey: 5231190,
@@ -596,7 +662,9 @@ describe('gbifMatchSpecies', () => {
     const ctx = createMockContext({ errors: gbifMatchSpecies.errors });
     const input = gbifMatchSpecies.input.parse({ name: 'xyznonexistentspecies' });
 
-    const err = await gbifMatchSpecies.handler(input, ctx).catch((e: unknown) => e);
+    const err = await Promise.resolve(gbifMatchSpecies.handler(input, ctx)).catch(
+      (e: unknown) => e,
+    );
     expect(err).toMatchObject({ data: { reason: 'no_match' } });
     // Without a GBIF note the message stays as it was.
     expect((err as Error).message).toBe('No backbone match for "xyznonexistentspecies"');
@@ -625,7 +693,9 @@ describe('gbifMatchSpecies', () => {
 
     const ctx = createMockContext({ errors: gbifMatchSpecies.errors });
     const input = gbifMatchSpecies.input.parse({ name: 'Oenanthe', kingdom: 'Animalia' });
-    const err = await gbifMatchSpecies.handler(input, ctx).catch((e: unknown) => e);
+    const err = await Promise.resolve(gbifMatchSpecies.handler(input, ctx)).catch(
+      (e: unknown) => e,
+    );
 
     expect(err).toMatchObject({ data: { reason: 'no_match' } });
     expect((err as Error).message).toContain('Multiple equal matches for Oenanthe');
@@ -666,22 +736,16 @@ describe('gbifMatchSpecies', () => {
     );
   });
 
-  /**
-   * #54 — the forward tested `?.trim()`, so a blank kingdom was dropped and the name
-   * matched against the whole backbone. Measured on the built server: `Parus major`
-   * with `kingdom: ""` and with a whitespace-only value each resolve to usageKey
-   * 9705453 at confidence 99, identical to omitting the field, where `Plantae`
-   * resolves to 9711704. The undisambiguated match is the outcome the caller reached
-   * for this field to avoid, and nothing in the response says so.
-   */
-  it.each(['', '   '])(
+  it.each(['\t', '   '])(
     'rejects kingdom "%s" instead of matching undisambiguated',
     async (blank) => {
       const ctx = createMockContext({ errors: gbifMatchSpecies.errors });
       const input = gbifMatchSpecies.input.parse({ name: 'Parus major', kingdom: blank });
       expect(input.kingdom).toBe(blank);
 
-      const err = await gbifMatchSpecies.handler(input, ctx).catch((e: unknown) => e);
+      const err = await Promise.resolve(gbifMatchSpecies.handler(input, ctx)).catch(
+        (e: unknown) => e,
+      );
 
       expect(err).toMatchObject({ data: { reason: 'invalid_filter' } });
       expect((err as Error).message).toContain('kingdom');
@@ -867,7 +931,7 @@ describe('gbifMatchSpecies', () => {
 
   it('renders an accepted name literally in content[]', () => {
     const blocks = gbifMatchSpecies.format!({ taxonKey: 1, acceptedName: 'Aus *bus* <i>' });
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     expect(text).toContain('**Accepted name:** Aus &#42;bus&#42; &#60;i&#62;');
   });
 
@@ -1121,7 +1185,7 @@ describe('gbifMatchSpecies', () => {
     'renders %sKey 0 beside its name (#80)',
     (rank) => {
       const blocks = gbifMatchSpecies.format!({ [rank]: 'Xname', [`${rank}Key`]: 0 } as never);
-      const text = blocks[0].type === 'text' ? blocks[0].text : '';
+      const text = firstText(blocks);
       expect(text).toContain('Xname (0)');
     },
   );
@@ -1129,7 +1193,7 @@ describe('gbifMatchSpecies', () => {
   /** Characterization — an absent key still renders no parenthetical. */
   it('renders no parenthetical when the rank key is absent', () => {
     const blocks = gbifMatchSpecies.format!({ kingdom: 'Animalia' });
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     expect(text).toContain('Kingdom: Animalia');
     expect(text).not.toContain('Animalia (');
   });
@@ -1148,7 +1212,7 @@ describe('gbifMatchSpecies', () => {
     };
     const blocks = gbifMatchSpecies.format!(output);
     expect(blocks.some((b) => b.type === 'text')).toBe(true);
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     expect(text).toContain('5231190');
     expect(text).toContain('Parus major');
     expect(text).toContain('99');
@@ -1163,7 +1227,7 @@ describe('gbifMatchSpecies', () => {
       canonicalName: 'Felis leo',
       status: 'SYNONYM',
     });
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
 
     expect(text).toContain('5219404');
     expect(text).toContain('7630906');
@@ -1178,7 +1242,7 @@ describe('gbifMatchSpecies', () => {
   it('formats sparse output without invented facts', () => {
     const blocks = gbifMatchSpecies.format!({});
     expect(blocks.some((b) => b.type === 'text')).toBe(true);
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     // No fabricated values for missing fields
     expect(text).not.toContain('undefined');
     expect(text).not.toContain('null');

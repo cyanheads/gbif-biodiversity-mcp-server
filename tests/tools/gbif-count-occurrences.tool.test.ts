@@ -4,9 +4,10 @@
  */
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { gbifCountOccurrences } from '@/mcp-server/tools/definitions/gbif-count-occurrences.tool.js';
+import { firstText, runToolContract } from '../helpers/tool-contract.js';
 
 vi.mock('@/services/gbif/gbif-service.js', () => ({
   getGbifService: vi.fn(),
@@ -28,7 +29,7 @@ describe('gbifCountOccurrences', () => {
   it('returns count for taxon + country filters', async () => {
     mockCountOccurrences.mockResolvedValue(42000);
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifCountOccurrences.errors });
     const input = gbifCountOccurrences.input.parse({ taxonKey: 5231190, country: 'GB' });
     const result = await gbifCountOccurrences.handler(input, ctx);
 
@@ -42,7 +43,7 @@ describe('gbifCountOccurrences', () => {
   it('returns count with no filters', async () => {
     mockCountOccurrences.mockResolvedValue(2400000000);
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifCountOccurrences.errors });
     const input = gbifCountOccurrences.input.parse({});
     const result = await gbifCountOccurrences.handler(input, ctx);
 
@@ -52,7 +53,7 @@ describe('gbifCountOccurrences', () => {
   it('returns zero count', async () => {
     mockCountOccurrences.mockResolvedValue(0);
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifCountOccurrences.errors });
     const input = gbifCountOccurrences.input.parse({ taxonKey: 9999999 });
     const result = await gbifCountOccurrences.handler(input, ctx);
 
@@ -62,7 +63,7 @@ describe('gbifCountOccurrences', () => {
   it('passes isGeoreferenced filter', async () => {
     mockCountOccurrences.mockResolvedValue(1000);
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifCountOccurrences.errors });
     const input = gbifCountOccurrences.input.parse({ isGeoreferenced: true });
     await gbifCountOccurrences.handler(input, ctx);
 
@@ -102,7 +103,7 @@ describe('gbifCountOccurrences', () => {
         data: {
           reason: 'invalid_filter',
           recovery: {
-            hint: 'A blank filter is not a way to skip one — omit the field instead. Supply hasCoordinate or its alias isGeoreferenced alone, or both with equal values. Otherwise correct the named filter: geometry is a closed WKT ring in longitude latitude order, geoDistance is latitude,longitude,distance with the distance ending in km or m ("38.17,-3.95,25km"), ranges are "min,max", where "*" may stand for an open end, written with no whitespace between the "*" and the comma ("*,1990"), but never for the whole value, datasetKey is a UUID from gbif_search_datasets, publishingOrg is an organization UUID from gbif_search_publishers, gadmGid is an uppercase GADM GID such as ESP.1_1 from a GADM_LEVEL_0_GID through GADM_LEVEL_3_GID facet or the gadm field of gbif_get_occurrence, taxonKey takes a Backbone key and checklistTaxonKey a Catalogue of Life key such as 3WSJV from gbif_match_species, the second only with checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b and the first only without it, typeStatus and establishmentMeans take a concept the message lists, and country and publishingCountry take a GBIF code, exact title, or enum name, ignoring case. Take a canonical code from a COUNTRY or PUBLISHING_COUNTRY facet on gbif_occurrence_facets.',
+            hint: 'To skip a text filter, omit it or send an empty string. Supply hasCoordinate or its alias isGeoreferenced alone, or both with equal values. Otherwise correct the named filter: geometry is a closed WKT ring in longitude latitude order, geoDistance is latitude,longitude,distance with the distance ending in km or m ("38.17,-3.95,25km"), ranges are "min,max", where "*" may stand for an open end, written with no whitespace between the "*" and the comma ("*,1990"), but never for the whole value, datasetKey is a UUID from gbif_search_datasets, publishingOrg is an organization UUID from gbif_search_publishers, gadmGid is an uppercase GADM GID such as ESP.1_1 from a GADM_LEVEL_0_GID through GADM_LEVEL_3_GID facet or the gadm field of gbif_get_occurrence, taxonKey takes a Backbone key and checklistTaxonKey a Catalogue of Life key such as 3WSJV from gbif_match_species, the second only with checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b and the first only without it, each typeStatus and establishmentMeans value must be a concept the message lists, and country and publishingCountry take a GBIF code, exact title, or enum name, ignoring case. Take a canonical code from a COUNTRY or PUBLISHING_COUNTRY facet on gbif_occurrence_facets.',
           },
         },
       },
@@ -110,23 +111,11 @@ describe('gbifCountOccurrences', () => {
     expect(mockCountOccurrences).not.toHaveBeenCalled();
   });
 
-  /**
-   * #53 — the guard used to fire on a non-blank value, so an empty string cleared it
-   * and the forward alike and the count ran unscoped. Measured on the built server:
-   * `taxonKey=212` with `datasetKey: ""` counts 2,351,689,943, identical to the same
-   * call with no datasetKey at all, where the eBird key counts 1,775,781,186. A count
-   * is the whole output here, so nothing else in the response contradicts it.
-   */
-  it('rejects an empty datasetKey instead of counting every dataset', async () => {
-    const ctx = createMockContext({ errors: gbifCountOccurrences.errors });
-    const input = gbifCountOccurrences.input.parse({ taxonKey: 212, datasetKey: '' });
-    expect(input.datasetKey).toBe('');
-
-    const err = await gbifCountOccurrences.handler(input, ctx).catch((e: unknown) => e);
-
-    expect(err).toMatchObject({ data: { reason: 'invalid_filter' } });
-    expect((err as Error).message).toContain('datasetKey');
-    expect(mockCountOccurrences).not.toHaveBeenCalled();
+  it('omits an empty datasetKey from the request and scope', async () => {
+    mockCountOccurrences.mockResolvedValue(0);
+    const result = await runToolContract(gbifCountOccurrences, { taxonKey: 212, datasetKey: '' });
+    expect(result.structuredContent?.scope).toEqual({ taxonKey: 212, occurrenceStatus: 'PRESENT' });
+    expect(mockCountOccurrences.mock.calls[0]?.[0]).not.toHaveProperty('datasetKey');
   });
 
   /** Omitting the field is still how a caller counts across every dataset. */
@@ -151,7 +140,7 @@ describe('gbifCountOccurrences', () => {
   it('filters to PRESENT by default and says so', async () => {
     mockCountOccurrences.mockResolvedValue(79);
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifCountOccurrences.errors });
     const input = gbifCountOccurrences.input.parse({ taxonKey: 2263005 });
     const result = await gbifCountOccurrences.handler(input, ctx);
 
@@ -174,7 +163,7 @@ describe('gbifCountOccurrences', () => {
   it('omits the filter entirely for ANY and drops the exclusion notice', async () => {
     mockCountOccurrences.mockResolvedValue(2351582);
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifCountOccurrences.errors });
     const input = gbifCountOccurrences.input.parse({
       taxonKey: 2263005,
       occurrenceStatus: 'ANY',
@@ -198,7 +187,7 @@ describe('gbifCountOccurrences', () => {
   it('passes ABSENT through and announces that the count is not sightings', async () => {
     mockCountOccurrences.mockResolvedValue(2351503);
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifCountOccurrences.errors });
     const input = gbifCountOccurrences.input.parse({
       taxonKey: 2263005,
       occurrenceStatus: 'ABSENT',
@@ -221,7 +210,7 @@ describe('gbifCountOccurrences', () => {
   it('flags a count paging cannot reach and names the partition route', async () => {
     mockCountOccurrences.mockResolvedValue(60290950);
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifCountOccurrences.errors });
     const input = gbifCountOccurrences.input.parse({ taxonKey: 212, country: 'GB' });
     await gbifCountOccurrences.handler(input, ctx);
 
@@ -234,7 +223,7 @@ describe('gbifCountOccurrences', () => {
   it('leaves a reachable count unflagged', async () => {
     mockCountOccurrences.mockResolvedValue(100001);
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifCountOccurrences.errors });
     await gbifCountOccurrences.handler(gbifCountOccurrences.input.parse({}), ctx);
 
     expect(getEnrichment(ctx).notice as string).not.toContain('DATASET_KEY');
@@ -250,7 +239,7 @@ describe('gbifCountOccurrences', () => {
   it('forwards publishingCountry and stateProvince to the service', async () => {
     mockCountOccurrences.mockResolvedValue(508756);
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifCountOccurrences.errors });
     const input = gbifCountOccurrences.input.parse({
       taxonKey: 212,
       country: 'GB',
@@ -272,7 +261,7 @@ describe('gbifCountOccurrences', () => {
   it('omits publishingCountry and stateProvince when not provided', async () => {
     mockCountOccurrences.mockResolvedValue(1);
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifCountOccurrences.errors });
     await gbifCountOccurrences.handler(gbifCountOccurrences.input.parse({ taxonKey: 212 }), ctx);
 
     expect(mockCountOccurrences).toHaveBeenCalledWith(
@@ -285,15 +274,7 @@ describe('gbifCountOccurrences', () => {
     );
   });
 
-  /**
-   * #54 — the forward tested `?.trim()`, so a blank stateProvince was dropped and the
-   * count covered the whole surrounding scope. Measured on the built server:
-   * `taxonKey=212` + `country=GB` + `occurrenceStatus=PRESENT` counts 47,672,439 under
-   * `stateProvince: "England"` and 60,290,950 under `""` or a whitespace-only value,
-   * which is the figure the same call returns with the field omitted. A count is the
-   * whole output here, so nothing else in the response contradicts the wrong figure.
-   */
-  it.each(['', '   '])(
+  it.each(['\t', '   '])(
     'rejects stateProvince "%s" instead of counting the whole scope',
     async (blank) => {
       const ctx = createMockContext({ errors: gbifCountOccurrences.errors });
@@ -304,7 +285,9 @@ describe('gbifCountOccurrences', () => {
       });
       expect(input.stateProvince).toBe(blank);
 
-      const err = await gbifCountOccurrences.handler(input, ctx).catch((e: unknown) => e);
+      const err = await Promise.resolve(gbifCountOccurrences.handler(input, ctx)).catch(
+        (e: unknown) => e,
+      );
 
       expect(err).toMatchObject({ data: { reason: 'invalid_filter' } });
       expect((err as Error).message).toContain('stateProvince');
@@ -346,7 +329,7 @@ describe('gbifCountOccurrences', () => {
   it('flags a zero count under a stateProvince filter as possibly a misspelling', async () => {
     mockCountOccurrences.mockResolvedValue(0);
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifCountOccurrences.errors });
     const input = gbifCountOccurrences.input.parse({ taxonKey: 212, stateProvince: 'england' });
     await gbifCountOccurrences.handler(input, ctx);
 
@@ -359,7 +342,7 @@ describe('gbifCountOccurrences', () => {
   it('leaves the stateProvince guidance off a count that matched', async () => {
     mockCountOccurrences.mockResolvedValue(47672439);
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifCountOccurrences.errors });
     const input = gbifCountOccurrences.input.parse({ taxonKey: 212, stateProvince: 'England' });
     await gbifCountOccurrences.handler(input, ctx);
 
@@ -369,7 +352,7 @@ describe('gbifCountOccurrences', () => {
   it('does not fire the stateProvince guidance on a zero count without the filter', async () => {
     mockCountOccurrences.mockResolvedValue(0);
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifCountOccurrences.errors });
     await gbifCountOccurrences.handler(gbifCountOccurrences.input.parse({ taxonKey: 212 }), ctx);
 
     expect((getEnrichment(ctx).notice as string) ?? '').not.toMatch(/case-sensitive/i);
@@ -394,7 +377,7 @@ describe('gbifCountOccurrences', () => {
   it('passes iucnRedListCategory to the service', async () => {
     mockCountOccurrences.mockResolvedValue(4989);
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifCountOccurrences.errors });
     const input = gbifCountOccurrences.input.parse({
       taxonKey: 5219404,
       iucnRedListCategory: 'VU',
@@ -410,7 +393,7 @@ describe('gbifCountOccurrences', () => {
   it('omits iucnRedListCategory when not provided', async () => {
     mockCountOccurrences.mockResolvedValue(0);
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifCountOccurrences.errors });
     const input = gbifCountOccurrences.input.parse({ taxonKey: 5219404 });
     await gbifCountOccurrences.handler(input, ctx);
 
@@ -464,7 +447,7 @@ describe('gbifCountOccurrences', () => {
 
   it('formats count as text', () => {
     const blocks = gbifCountOccurrences.format!({ count: 42000 });
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     expect(text).toContain('42000');
   });
 });

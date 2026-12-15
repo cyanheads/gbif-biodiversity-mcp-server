@@ -7,13 +7,16 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { CHECKLIST_KEY_VALUES, COL_XR_CHECKLIST_KEY } from '@/services/gbif/types.js';
 import {
+  blankTextFilterViolation,
   escapeMarkdownText,
-  firstBlankFilter,
   higherRankNote,
   isAmbiguousMatchNote,
+  kingdomMismatch,
   type MatchedTaxon,
   matchKeyFields,
   matchName,
+  omitEmptyFilters,
+  scientificNameInput,
 } from '../utils.js';
 
 /**
@@ -23,7 +26,11 @@ import {
  * Backbone integers, and at gbif_get_species, which takes integer usage keys: a
  * Catalogue of Life key is a string that fits neither.
  */
-function matchNotice(name: string, taxon: MatchedTaxon): string | undefined {
+function matchNotice(
+  name: string,
+  taxon: MatchedTaxon,
+  kingdom: string | undefined,
+): string | undefined {
   const { key, matchType, canonicalName, status, acceptedName } = taxon;
   const backbone = key.field === 'taxonKey';
   const notices: string[] = [];
@@ -52,6 +59,8 @@ function matchNotice(name: string, taxon: MatchedTaxon): string | undefined {
       );
     }
   }
+  const mismatch = kingdomMismatch(kingdom, taxon.classification.kingdom, taxon.domain);
+  if (mismatch) notices.push(mismatch);
   return notices.length > 0 ? notices.join(' ') : undefined;
 }
 
@@ -61,11 +70,9 @@ export const gbifMatchSpecies = tool('gbif_match_species', {
     "Match a scientific name against the GBIF backbone taxonomy. Returns the best-matching taxon with full classification and a confidence score (0–100). This is the mandatory first step for any GBIF workflow — it returns the backbone taxonKey required by gbif_search_occurrences, gbif_count_occurrences, and gbif_occurrence_facets. When the name GBIF matched is a synonym — the queried name, or the higher taxon a HIGHERRANK match falls back to — taxonKey is the accepted taxon it resolves to and matchedTaxonKey carries the synonym's own key; occurrence counts differ sharply between the two, so pass taxonKey. acceptedName names that accepted taxon whenever GBIF's answer does. matchType HIGHERRANK is GBIF's label for a match made at a higher rank: a misspelled or unknown species falls back to its genus or even its kingdom, at a confidence that can exceed 90, and a bare genus name carries the label too, matched as that genus. taxonKey then covers that whole taxon, or its accepted taxon when it is a synonym, and a notice names it. Below confidence 80, the match should be reviewed. matchType NONE means no usable match was found — try removing the strict flag or broadening the name; when GBIF reports several equal matches, as for a genus name shared by an animal and a plant, set kingdom to pick one. GBIF no longer updates the backbone, so a name described or revised since its last build falls back to a higher taxon there; checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b matches against the Catalogue of Life eXtended Release instead, GBIF's current taxonomy, and returns its keys as strings in checklistTaxonKey and checklistMatchedTaxonKey with no taxonKey or rank keys — they are not backbone keys, and no tool that takes a numeric taxonKey can use them, but gbif_search_occurrences, gbif_count_occurrences, and gbif_occurrence_facets take checklistTaxonKey under that name, with checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
-    name: z
-      .string()
-      .describe(
-        'Scientific name to match. Examples: "Parus major", "Agaricus bisporus", "Homo sapiens". Fuzzy matching handles minor spelling variations. Common names are not supported — use gbif_search_species for vernacular name searches.',
-      ),
+    name: scientificNameInput.describe(
+      'Nonblank scientific name to match. Examples: "Parus major", "Agaricus bisporus", "Homo sapiens". Fuzzy matching handles minor spelling variations. Common names are not supported — use gbif_search_species for vernacular name searches.',
+    ),
     strict: z
       .boolean()
       .default(false)
@@ -76,7 +83,7 @@ export const gbifMatchSpecies = tool('gbif_match_species', {
       .string()
       .optional()
       .describe(
-        'Narrow the match to a specific kingdom (e.g., "Animalia", "Plantae", "Fungi") to disambiguate names that appear in multiple kingdoms. Omit the field to match against the whole checklist — a blank or whitespace-only value is rejected rather than dropped, because GBIF answers one with the undisambiguated match, which is indistinguishable from a match that honored the kingdom.',
+        'Hint to distinguish names shared across kingdoms (e.g., "Animalia", "Plantae", "Fungi"). Even a strict match can return another kingdom. An empty string leaves this filter unset. Whitespace alone is invalid.',
       ),
     rank: z
       .enum(['KINGDOM', 'PHYLUM', 'CLASS', 'ORDER', 'FAMILY', 'GENUS', 'SPECIES', 'SUBSPECIES'])
@@ -186,16 +193,10 @@ export const gbifMatchSpecies = tool('gbif_match_species', {
       .string()
       .optional()
       .describe(
-        'Guidance when matchType is HIGHERRANK — naming the taxon and rank GBIF matched and what the key covers — or when the matched name was a synonym and the key was resolved to the accepted taxon. A higher-rank match on a synonym carries both. Absent on any other match of an accepted name.',
+        'Names the taxon and rank a HIGHERRANK match covers and explains any synonym resolution. Also flags a returned kingdom that differs from the hint unless the hint matches the Catalogue of Life domain. Absent when none applies.',
       ),
   },
 
-  /**
-   * `invalid_filter` covers a locally rejected value only. `/species/match` answers
-   * HTTP 200 for every input this schema can produce — a malformed kingdom, an
-   * out-of-enum rank, and an empty, very long, or control-character name all come
-   * back as a normal match or matchType NONE — so nothing upstream can raise it.
-   */
   errors: [
     {
       reason: 'no_match',
@@ -207,34 +208,21 @@ export const gbifMatchSpecies = tool('gbif_match_species', {
     {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.InvalidParams,
-      when: 'kingdom was supplied blank or whitespace-only, which disambiguates nothing.',
+      when: 'kingdom contains only whitespace, which disambiguates nothing.',
       recovery:
-        'Supply kingdom as a kingdom name such as Animalia, Plantae, or Fungi, or omit the field to match against the whole checklist — a blank value is not a way to skip the filter.',
+        'Supply kingdom as a kingdom name such as Animalia, Plantae, or Fungi, or omit the field to match against the whole checklist or send an empty string.',
     },
   ],
 
   async handler(input, ctx) {
+    input = omitEmptyFilters(input);
     ctx.log.info('Matching species name', {
       name: input.name,
       strict: input.strict,
       checklistKey: input.checklistKey,
     });
-    /**
-     * Checked on presence rather than on a non-blank value. `/species/match` ignores
-     * a blank kingdom and matches against the whole backbone: `Parus major` with
-     * `kingdom=` and with `kingdom=%20%20` each resolve to usageKey 9705453 at
-     * confidence 99, the same as omitting the field, where `kingdom=Plantae` resolves
-     * to 9711704 instead. The undisambiguated answer is the one the caller reached
-     * for this field to avoid, and nothing in the response says the constraint was
-     * dropped.
-     */
-    const blankFilter = firstBlankFilter({ kingdom: input.kingdom });
-    if (blankFilter) {
-      throw ctx.fail(
-        'invalid_filter',
-        `${blankFilter} was supplied blank. Omit the field to leave it unfiltered — a blank value is not a way to skip a filter.`,
-      );
-    }
+    const violation = blankTextFilterViolation({ kingdom: input.kingdom });
+    if (violation) throw ctx.fail('invalid_filter', violation);
 
     const answer = await matchName(
       {
@@ -264,7 +252,7 @@ export const gbifMatchSpecies = tool('gbif_match_species', {
     }
 
     const { taxon } = answer;
-    const notice = matchNotice(input.name, taxon);
+    const notice = matchNotice(input.name, taxon, input.kingdom);
     if (notice) ctx.enrich.notice(notice);
 
     return {

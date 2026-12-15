@@ -6,10 +6,11 @@
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
-import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { gbifGetSpeciesChildren } from '@/mcp-server/tools/definitions/gbif-get-species-children.tool.js';
 import { gbifSearchSpecies } from '@/mcp-server/tools/definitions/gbif-search-species.tool.js';
+import { firstText, required, runToolContract } from '../helpers/tool-contract.js';
 
 vi.mock('@/services/gbif/gbif-service.js', () => ({
   getGbifService: vi.fn(),
@@ -52,6 +53,7 @@ describe('gbifGetSpeciesChildren', () => {
     const text = JSON.stringify(result.content);
     expect(text).toContain('- **A &#42;minor&#42;** [A &#42;minor&#42; B &#38;amp; C]');
     expect(text).toContain('Common name: Great &#95;tit&#95;');
+    expect(mockGetSpecies).not.toHaveBeenCalled();
   });
 
   it('returns children and enrichment with pagination metadata', async () => {
@@ -85,10 +87,10 @@ describe('gbifGetSpeciesChildren', () => {
     const result = await gbifGetSpeciesChildren.handler(input, ctx);
 
     expect(result.children).toHaveLength(2);
-    expect(result.children[0].key).toBe(5231190);
-    expect(result.children[0].canonicalName).toBe('Parus major');
-    expect(result.children[0].vernacularName).toBe('Great Tit');
-    expect(result.children[0].numOccurrences).toBe(5000000);
+    expect(required(result.children[0]).key).toBe(5231190);
+    expect(required(result.children[0]).canonicalName).toBe('Parus major');
+    expect(required(result.children[0]).vernacularName).toBe('Great Tit');
+    expect(required(result.children[0]).numOccurrences).toBe(5000000);
 
     const enrichment = getEnrichment(ctx);
     // GBIF's /children response carries no total count, so none is surfaced (issue #3).
@@ -121,7 +123,7 @@ describe('gbifGetSpeciesChildren', () => {
     const result = await gbifGetSpeciesChildren.handler(input, ctx);
 
     expect(result.children).toHaveLength(3);
-    expect(result.children[0].canonicalName).toBe('Parus afer');
+    expect(required(result.children[0]).canonicalName).toBe('Parus afer');
 
     const enrichment = getEnrichment(ctx);
     expect(enrichment).not.toHaveProperty('totalCount');
@@ -203,6 +205,38 @@ describe('gbifGetSpeciesChildren', () => {
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
+  it.each([0, 50])(
+    'identifies a deleted parent before giving paging advice at offset %i',
+    async (offset) => {
+      const deleted = '2016-04-13T15:53:47.951+00:00';
+      mockGetSpeciesChildren.mockResolvedValue({ results: [], endOfRecords: true });
+      mockGetSpecies.mockResolvedValue({ key: 10, deleted });
+      const result = await runToolContract(gbifGetSpeciesChildren, {
+        taxonKey: 10,
+        offset,
+        limit: 1001,
+      });
+      expect(mockGetSpecies).toHaveBeenCalledTimes(1);
+      for (const text of [result.structuredContent?.notice, JSON.stringify(result.content)]) {
+        expect(text).toContain(deleted);
+        expect(text).toContain('1001');
+        expect(text).toContain('1000');
+        expect(text).not.toMatch(/no direct children|reset offset/i);
+      }
+    },
+  );
+
+  it('distinguishes an exhausted page of a current taxon from a leaf', async () => {
+    mockGetSpeciesChildren.mockResolvedValue({ results: [], endOfRecords: true });
+    mockGetSpecies.mockResolvedValue({ key: 7765738 });
+    const result = await runToolContract(gbifGetSpeciesChildren, {
+      taxonKey: 7765738,
+      offset: 500,
+    });
+    expect(result.structuredContent?.notice).toContain('Reset offset to 0');
+    expect(JSON.stringify(result.content)).toContain('Reset offset to 0');
+  });
+
   it('enriches with notice when valid taxon has no children', async () => {
     mockGetSpeciesChildren.mockResolvedValue({
       results: [],
@@ -279,9 +313,9 @@ describe('gbifGetSpeciesChildren', () => {
     const input = gbifGetSpeciesChildren.input.parse({ taxonKey: 100 });
     const result = await gbifGetSpeciesChildren.handler(input, ctx);
 
-    expect(result.children[0].key).toBe(999);
-    expect(result.children[0].canonicalName).toBeUndefined();
-    expect(result.children[0].vernacularName).toBeUndefined();
+    expect(required(result.children[0]).key).toBe(999);
+    expect(required(result.children[0]).canonicalName).toBeUndefined();
+    expect(required(result.children[0]).vernacularName).toBeUndefined();
   });
 
   it('formats output with key fields', () => {
@@ -300,7 +334,7 @@ describe('gbifGetSpeciesChildren', () => {
       ],
     };
     const blocks = gbifGetSpeciesChildren.format!(output);
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     expect(text).toContain('5231190');
     expect(text).toContain('Parus major');
   });
@@ -314,7 +348,7 @@ describe('gbifGetSpeciesChildren', () => {
     const blocks = gbifGetSpeciesChildren.format!({
       children: [{ key: 216995197, scientificName: 'coleopteraJanzen01', rank: 'UNRANKED' }],
     });
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
 
     expect(text).toContain('coleopteraJanzen01');
     expect(text).not.toContain('Unknown');
@@ -322,7 +356,7 @@ describe('gbifGetSpeciesChildren', () => {
 
   it('still prints Unknown when GBIF supplies no name at all', () => {
     const blocks = gbifGetSpeciesChildren.format!({ children: [{ key: 999 }] });
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
 
     expect(text).toContain('Unknown');
   });
@@ -424,9 +458,12 @@ describe('gbifGetSpeciesChildren', () => {
 
       const { McpError } = await import('@cyanheads/mcp-ts-core/errors');
       mockGetSpecies.mockRejectedValue(new McpError(JsonRpcErrorCode.NotFound, 'Not found'));
-      const err = await gbifGetSpeciesChildren
-        .handler(gbifGetSpeciesChildren.input.parse({ taxonKey: 2147483647 }), ctx)
-        .catch((e: unknown) => e);
+      const err = await Promise.resolve(
+        gbifGetSpeciesChildren.handler(
+          gbifGetSpeciesChildren.input.parse({ taxonKey: 2147483647 }),
+          ctx,
+        ),
+      ).catch((e: unknown) => e);
       expect(err).toMatchObject({ data: { reason: 'not_found' } });
       expect((err as Error).message).toContain('2147483647');
       expect((err as Error).message).not.toMatch(/backbone/i);

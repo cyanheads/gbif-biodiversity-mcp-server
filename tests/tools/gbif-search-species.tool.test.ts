@@ -4,10 +4,11 @@
  */
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { gbifGetSpecies } from '@/mcp-server/tools/definitions/gbif-get-species.tool.js';
 import { gbifSearchSpecies } from '@/mcp-server/tools/definitions/gbif-search-species.tool.js';
+import { firstText, required, runToolContract } from '../helpers/tool-contract.js';
 
 vi.mock('@/services/gbif/gbif-service.js', () => ({
   getGbifService: vi.fn(),
@@ -214,7 +215,7 @@ describe('gbifSearchSpecies', () => {
     const result = await runToolContract(gbifSearchSpecies, {});
     expect(result.isError).not.toBe(true);
     expect(result.structuredContent).toMatchObject({ taxa: [{ key: 999 }] });
-    const taxon = gbifSearchSpecies.output.parse(result.structuredContent).taxa[0];
+    const taxon = required(gbifSearchSpecies.output.parse(result.structuredContent).taxa[0]);
     expect(taxon.nubKey).toBeUndefined();
     expect(taxon.datasetKey).toBeUndefined();
     const text = JSON.stringify(result.content);
@@ -264,7 +265,7 @@ describe('gbifSearchSpecies', () => {
       endOfRecords: page.endOfRecords,
       taxa: page.results,
     });
-    expect(mockSearchSpecies.mock.calls[0][0]).toMatchObject({
+    expect(required(mockSearchSpecies.mock.calls[0])[0]).toMatchObject({
       datasetKey: 'd7dddbf4-2cf0-4f39-9b2a-bb099caae36c',
       offset: page.offset,
       limit: 1000,
@@ -277,8 +278,8 @@ describe('gbifSearchSpecies', () => {
     } else expect(text).toContain('2878688');
   });
 
-  it('retains invalid_filter recovery on both surfaces for a blank checklist', async () => {
-    const result = await runToolContract(gbifSearchSpecies, { datasetKey: '' });
+  it('retains invalid_filter recovery on both surfaces for a whitespace-only checklist', async () => {
+    const result = await runToolContract(gbifSearchSpecies, { datasetKey: ' ' });
     expect(result.isError).toBe(true);
     expect(result.structuredContent).toMatchObject({
       error: { data: { reason: 'invalid_filter' } },
@@ -313,12 +314,12 @@ describe('gbifSearchSpecies', () => {
       endOfRecords: false,
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifSearchSpecies.errors });
     const input = gbifSearchSpecies.input.parse({ q: 'Parus major' });
     const result = await gbifSearchSpecies.handler(input, ctx);
 
     expect(result.taxa).toHaveLength(1);
-    const taxon = result.taxa[0];
+    const taxon = required(result.taxa[0]);
     expect(taxon.key).toBe(5231190);
     expect(taxon.canonicalName).toBe('Parus major');
     expect(taxon.vernacularName).toBe('Great Tit');
@@ -343,11 +344,11 @@ describe('gbifSearchSpecies', () => {
       endOfRecords: true,
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifSearchSpecies.errors });
     const input = gbifSearchSpecies.input.parse({});
     const result = await gbifSearchSpecies.handler(input, ctx);
 
-    expect(result.taxa[0].class).toBe('Mammalia');
+    expect(required(result.taxa[0]).class).toBe('Mammalia');
   });
 
   it('includes extinct when explicitly boolean', async () => {
@@ -359,11 +360,11 @@ describe('gbifSearchSpecies', () => {
       endOfRecords: true,
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifSearchSpecies.errors });
     const input = gbifSearchSpecies.input.parse({ isExtinct: true });
     const result = await gbifSearchSpecies.handler(input, ctx);
 
-    expect(result.taxa[0].extinct).toBe(true);
+    expect(required(result.taxa[0]).extinct).toBe(true);
   });
 
   it('enriches with notice on empty results', async () => {
@@ -375,7 +376,7 @@ describe('gbifSearchSpecies', () => {
       endOfRecords: true,
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifSearchSpecies.errors });
     const input = gbifSearchSpecies.input.parse({ q: 'nonexistent_name_xyz' });
     const result = await gbifSearchSpecies.handler(input, ctx);
 
@@ -395,7 +396,7 @@ describe('gbifSearchSpecies', () => {
       endOfRecords: true,
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifSearchSpecies.errors });
     const input = gbifSearchSpecies.input.parse({ offset: 10 });
     await gbifSearchSpecies.handler(input, ctx);
 
@@ -407,7 +408,7 @@ describe('gbifSearchSpecies', () => {
   it('passes the rank filter through unchanged', async () => {
     mockSearchSpecies.mockResolvedValue(emptyPage);
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifSearchSpecies.errors });
     const input = gbifSearchSpecies.input.parse({ rank: 'FAMILY' });
     await gbifSearchSpecies.handler(input, ctx);
 
@@ -531,6 +532,85 @@ describe('gbifSearchSpecies', () => {
     expect(getEnrichment(ctx).taxonScope).toContain('genus');
   });
 
+  it.each([
+    [{ genus: 'Quercus' }, 0, 0, 'No taxa matched'],
+    [{ family: 'Fagaceae' }, 1, 2, 'Offset 2'],
+    [{ family: 'Fagaceae', genus: 'Quercus' }, 100001, 0, 'ceiling'],
+  ] as const)(
+    'preserves paging guidance alongside a kingdom mismatch for %j',
+    async (scope, count, offset, hint) => {
+      matchesByName({ Quercus: 'Quercus', Fagaceae: 'Fagaceae' });
+      mockSearchSpecies.mockResolvedValueOnce({ ...emptyPage, count, offset });
+      const result = await runToolContract(gbifSearchSpecies, {
+        ...scope,
+        kingdom: 'Animlia',
+        offset,
+      });
+      for (const surface of [
+        String(result.structuredContent?.notice),
+        JSON.stringify(result.content),
+      ]) {
+        expect(surface).toContain(hint);
+        expect(surface.match(/Kingdom mismatch/g)).toHaveLength(1);
+        expect(surface).toContain('Plantae');
+      }
+    },
+  );
+
+  it.each([false, true])(
+    'offers only verified outside alternatives on a kingdom mismatch (family filter %s)',
+    async (constrained) => {
+      matchesByName({ Fagaceae: 'Fagaceae' });
+      const candidate = {
+        canonicalName: 'Prunella',
+        matchType: 'EXACT',
+        rank: 'GENUS',
+        kingdom: 'Plantae',
+        familyKey: 2497,
+        scientificName: 'Prunella L.',
+      };
+      vi.mocked(getGbifService().getScopeAlternatives).mockResolvedValueOnce([
+        candidate,
+        {
+          ...candidate,
+          scientificName: 'Prunella Vieillot, 1816',
+          kingdom: 'Animalia',
+          familyKey: 9327,
+        },
+        {
+          canonicalName: 'Prunella',
+          matchType: 'EXACT',
+          rank: 'GENUS',
+          scientificName: 'Unverified',
+        },
+        { ...candidate, scientificName: 'Wrong rank', rank: 'SPECIES' },
+        { ...candidate, scientificName: 'Wrong name', canonicalName: 'Prunellus' },
+        { ...candidate, scientificName: 'Fuzzy', matchType: 'FUZZY' },
+      ]);
+      const result = await runToolContract(gbifSearchSpecies, {
+        genus: 'Prunella',
+        kingdom: 'Animlia',
+        ...(constrained && { family: 'Fagaceae' }),
+      });
+      expect(result.structuredContent?.error?.data).toMatchObject({
+        reason: 'unresolved_taxon_scope',
+      });
+      for (const surface of [
+        String(result.structuredContent?.error?.message),
+        JSON.stringify(result.content),
+      ]) {
+        expect(surface).not.toMatch(/Wrong|Unverified|Fuzzy/);
+        if (constrained) {
+          expect(surface).not.toMatch(/Prunella L|Vieillot|outside/);
+        } else {
+          expect(surface).toContain('outside the requested kingdom');
+          expect(surface).toContain('Prunella L. (kingdom: Plantae');
+          expect(surface).toContain('Prunella Vieillot, 1816 (kingdom: Animalia');
+        }
+      }
+    },
+  );
+
   /**
    * The kingdom rides along as GBIF's own disambiguator on the narrower lookup rather
    * than being resolved separately — it is what makes a name several kingdoms share
@@ -563,7 +643,9 @@ describe('gbifSearchSpecies', () => {
     const ctx = createMockContext({ errors: gbifSearchSpecies.errors });
     const input = gbifSearchSpecies.input.parse({ family: 'Paridaee' });
 
-    const err = await gbifSearchSpecies.handler(input, ctx).catch((e: unknown) => e);
+    const err = await Promise.resolve(gbifSearchSpecies.handler(input, ctx)).catch(
+      (e: unknown) => e,
+    );
 
     expect(err).toMatchObject({ data: { reason: 'unresolved_taxon_scope' } });
     expect((err as Error).message).toContain('Paridaee');
@@ -588,7 +670,9 @@ describe('gbifSearchSpecies', () => {
       const ctx = createMockContext({ errors: gbifSearchSpecies.errors });
       const input = gbifSearchSpecies.input.parse({ [field]: name });
 
-      const err = await gbifSearchSpecies.handler(input, ctx).catch((e: unknown) => e);
+      const err = await Promise.resolve(gbifSearchSpecies.handler(input, ctx)).catch(
+        (e: unknown) => e,
+      );
 
       expect(err).toMatchObject({ data: { reason: 'unresolved_taxon_scope' } });
       expect(mockSearchSpecies).not.toHaveBeenCalled();
@@ -605,7 +689,9 @@ describe('gbifSearchSpecies', () => {
     const ctx = createMockContext({ errors: gbifSearchSpecies.errors });
     const input = gbifSearchSpecies.input.parse({ family: 'Asteraceae', genus: 'Quercus' });
 
-    const err = await gbifSearchSpecies.handler(input, ctx).catch((e: unknown) => e);
+    const err = await Promise.resolve(gbifSearchSpecies.handler(input, ctx)).catch(
+      (e: unknown) => e,
+    );
 
     expect(err).toMatchObject({ data: { reason: 'conflicting_taxon_scope' } });
     expect((err as Error).message).toContain('Fagaceae');
@@ -739,7 +825,7 @@ describe('gbifSearchSpecies', () => {
         { key: 206097493, nubKey: 2878688, datasetKey: '2c38cf8a-f981-4dfb-bc9d-dd2b6fc792ed' },
       ],
     });
-    expect(mockSearchSpecies.mock.calls[0][0].datasetKey).toBe(
+    expect(required(mockSearchSpecies.mock.calls[0])[0].datasetKey).toBe(
       '2c38cf8a-f981-4dfb-bc9d-dd2b6fc792ed',
     );
     const text = JSON.stringify(result.content);
@@ -760,18 +846,14 @@ describe('gbifSearchSpecies', () => {
     expect(JSON.stringify(result.content)).not.toContain('another checklist');
   });
 
-  /**
-   * #54 — the forward tested `?.trim()`, so a blank q was dropped. `/species/search`
-   * answers the two blank forms two different ways and neither is the search that was
-   * asked for: `?q=` returns the whole 46,623,754-name index, exactly what the same
-   * call returns with no q at all, and `?q=%20%20` returns nothing.
-   */
-  it.each(['', '   '])('rejects q "%s" instead of browsing the whole backbone', async (blank) => {
+  it.each(['\t', '   '])('rejects q "%s" instead of browsing the whole backbone', async (blank) => {
     const ctx = createMockContext({ errors: gbifSearchSpecies.errors });
     const input = gbifSearchSpecies.input.parse({ q: blank });
     expect(input.q).toBe(blank);
 
-    const err = await gbifSearchSpecies.handler(input, ctx).catch((e: unknown) => e);
+    const err = await Promise.resolve(gbifSearchSpecies.handler(input, ctx)).catch(
+      (e: unknown) => e,
+    );
 
     expect(err).toMatchObject({ data: { reason: 'invalid_filter' } });
     expect((err as Error).message).toContain('q');
@@ -797,23 +879,15 @@ describe('gbifSearchSpecies', () => {
     );
   });
 
-  /**
-   * #53 — the guard used to fire on a non-blank value, so an empty string cleared it
-   * and the forward alike and the search ran against the whole backbone. Measured on
-   * the built server: `q=Aves` with `datasetKey: ""` returns the same 4,972 taxa as
-   * the same call with no datasetKey, so a caller scoping to one checklist gets every
-   * checklist and the backbone besides.
-   */
-  it('rejects an empty datasetKey instead of searching the whole backbone', async () => {
-    const ctx = createMockContext({ errors: gbifSearchSpecies.errors });
-    const input = gbifSearchSpecies.input.parse({ q: 'Aves', datasetKey: '' });
-    expect(input.datasetKey).toBe('');
-
-    const err = await gbifSearchSpecies.handler(input, ctx).catch((e: unknown) => e);
-
-    expect(err).toMatchObject({ data: { reason: 'invalid_filter' } });
-    expect((err as Error).message).toContain('datasetKey');
-    expect(mockSearchSpecies).not.toHaveBeenCalled();
+  it('uses the default backbone for an empty datasetKey while preserving the name query', async () => {
+    mockSearchSpecies.mockResolvedValue(emptyPage);
+    const result = await runToolContract(gbifSearchSpecies, { q: 'Aves', datasetKey: '' });
+    expect(result.isError).not.toBe(true);
+    expect(mockSearchSpecies.mock.calls[0]?.[0]).toMatchObject({ q: 'Aves' });
+    expect(mockSearchSpecies.mock.calls[0]?.[0]).toHaveProperty(
+      'datasetKey',
+      'd7dddbf4-2cf0-4f39-9b2a-bb099caae36c',
+    );
   });
 
   it('handles sparse taxon records', async () => {
@@ -825,13 +899,13 @@ describe('gbifSearchSpecies', () => {
       endOfRecords: true,
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifSearchSpecies.errors });
     const input = gbifSearchSpecies.input.parse({});
     const result = await gbifSearchSpecies.handler(input, ctx);
 
-    expect(result.taxa[0].key).toBe(999);
-    expect(result.taxa[0].canonicalName).toBeUndefined();
-    expect(result.taxa[0].extinct).toBeUndefined();
+    expect(required(result.taxa[0]).key).toBe(999);
+    expect(required(result.taxa[0]).canonicalName).toBeUndefined();
+    expect(required(result.taxa[0]).extinct).toBeUndefined();
   });
 
   it('formats output with key fields', () => {
@@ -850,7 +924,7 @@ describe('gbifSearchSpecies', () => {
       ],
     };
     const blocks = gbifSearchSpecies.format!(output);
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     expect(text).toContain('5231190');
     expect(text).toContain('Parus major');
     expect(text).toContain('Great Tit');
@@ -865,7 +939,7 @@ describe('gbifSearchSpecies', () => {
     const blocks = gbifSearchSpecies.format!({
       taxa: [{ key: 220425367, scientificName: 'unclassified Coleoptera', rank: 'FAMILY' }],
     });
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
 
     expect(text).toContain('unclassified Coleoptera');
     expect(text).not.toContain('Unknown');
@@ -873,7 +947,7 @@ describe('gbifSearchSpecies', () => {
 
   it('still prints Unknown when GBIF supplies no name at all', () => {
     const blocks = gbifSearchSpecies.format!({ taxa: [{ key: 999 }] });
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
 
     expect(text).toContain('Unknown');
   });
@@ -887,7 +961,9 @@ describe('gbifSearchSpecies', () => {
     const description =
       gbifSearchSpecies.output.shape.taxa.element.shape.numDescendants.description;
     expect(description).toBe('Count of descendant taxa under this taxon in its source checklist.');
-    expect(description).toBe(gbifGetSpecies.output.shape.numDescendants.description);
+    expect(gbifGetSpecies.output.shape.numDescendants.description).toBe(
+      `${description} A deleted usage can retain a historical count.`,
+    );
   });
 
   /**
@@ -906,7 +982,7 @@ describe('gbifSearchSpecies', () => {
       });
 
       expect(result.isError).not.toBe(true);
-      const taxon = gbifSearchSpecies.output.parse(result.structuredContent).taxa[0];
+      const taxon = required(gbifSearchSpecies.output.parse(result.structuredContent).taxa[0]);
       expect(taxon).not.toHaveProperty('numOccurrences');
       // q is the row's own name, so the first English entry names the row.
       expect(taxon.vernacularName).toBe('Red Tiger');
@@ -933,7 +1009,7 @@ describe('gbifSearchSpecies', () => {
       const { taxa } = gbifSearchSpecies.output.parse(result.structuredContent);
       expect(taxa.map((t) => t.key)).toEqual([1, 2, 3]);
       expect(taxa[0]).not.toHaveProperty('numOccurrences');
-      expect(taxa[1].numOccurrences).toBe(31853);
+      expect(required(taxa[1]).numOccurrences).toBe(31853);
       expect(taxa[2]).not.toHaveProperty('numOccurrences');
       const text = JSON.stringify(result.content);
       expect(text).toContain('**Occurrences:** 31853');
@@ -1057,7 +1133,7 @@ describe('gbifSearchSpecies', () => {
       const result = await runToolContract(gbifSearchSpecies, q === undefined ? {} : { q });
 
       expect(result.isError).not.toBe(true);
-      const taxon = gbifSearchSpecies.output.parse(result.structuredContent).taxa[0];
+      const taxon = required(gbifSearchSpecies.output.parse(result.structuredContent).taxa[0]);
       expect(taxon.vernacularName).toBe(expected);
       const text = JSON.stringify(result.content);
       if (expected === undefined) expect(text).not.toContain('Common name');
@@ -1143,7 +1219,7 @@ describe('gbifSearchSpecies', () => {
       const result = await runToolContract(gbifSearchSpecies, { limit: 1, offset: 0 });
 
       expect(result.isError).not.toBe(true);
-      expect(mockSearchSpecies.mock.calls[0][0]).toMatchObject({ limit: 1, offset: 0 });
+      expect(required(mockSearchSpecies.mock.calls[0])[0]).toMatchObject({ limit: 1, offset: 0 });
     });
 
     it('holds the integer constraint with read-limit clamping off', async () => {
@@ -1201,7 +1277,7 @@ describe('gbifSearchSpecies', () => {
 
       expect(result.isError).not.toBe(true);
       expect(mockSearchSpecies).toHaveBeenCalledTimes(1);
-      expect(mockSearchSpecies.mock.calls[0][0]).toMatchObject({ offset, limit });
+      expect(required(mockSearchSpecies.mock.calls[0])[0]).toMatchObject({ offset, limit });
     });
 
     it.each([
@@ -1311,7 +1387,7 @@ describe('gbifSearchSpecies', () => {
       const content = JSON.stringify(result.content);
       expect(content).toContain('limit requested 1001; applied 1000.');
       expect(content).toContain('2,101,916 taxa match');
-      expect(mockSearchSpecies.mock.calls[0][0]).toMatchObject({ limit: 1000 });
+      expect(required(mockSearchSpecies.mock.calls[0])[0]).toMatchObject({ limit: 1000 });
     });
 
     /** A past-end page under the ceiling is still served, with the existing past-end notice. */
@@ -1330,7 +1406,10 @@ describe('gbifSearchSpecies', () => {
       expect(result.structuredContent?.notice).toBe(
         'Offset 99980 exceeds totalCount (714). Reset offset to 0 or reduce it below 714 to page through results.',
       );
-      expect(mockSearchSpecies.mock.calls[0][0]).toMatchObject({ offset: 99_980, limit: 20 });
+      expect(required(mockSearchSpecies.mock.calls[0])[0]).toMatchObject({
+        offset: 99_980,
+        limit: 20,
+      });
     });
   });
 
@@ -1374,7 +1453,7 @@ describe('gbifSearchSpecies', () => {
         rank: 'SPECIES',
       });
 
-      expect(mockSearchSpecies.mock.calls[0][0]).toStrictEqual({
+      expect(required(mockSearchSpecies.mock.calls[0])[0]).toStrictEqual({
         rank: 'SPECIES',
         higherTaxonKey: 2877951,
         datasetKey: BACKBONE,
@@ -1436,7 +1515,7 @@ describe('gbifSearchSpecies', () => {
       });
 
       expect(result.isError).not.toBe(true);
-      expect(mockSearchSpecies.mock.calls[0][0]).toMatchObject({
+      expect(required(mockSearchSpecies.mock.calls[0])[0]).toMatchObject({
         rank: 'SPECIES',
         higherTaxonKey: 2877951,
         status: ['ACCEPTED'],
@@ -1461,7 +1540,7 @@ describe('gbifSearchSpecies', () => {
       });
 
       expect(result.isError).not.toBe(true);
-      expect(mockSearchSpecies.mock.calls[0][0]).toMatchObject({
+      expect(required(mockSearchSpecies.mock.calls[0])[0]).toMatchObject({
         q: 'Quercus',
         datasetKey: 'e1c3be64-2799-4342-8312-49d076993132',
         status: ['ACCEPTED', 'DOUBTFUL'],

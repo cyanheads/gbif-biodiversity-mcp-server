@@ -4,10 +4,11 @@
  */
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { gbifGetSpeciesClassification } from '@/mcp-server/tools/definitions/gbif-get-species-classification.tool.js';
 import { gbifSearchSpecies } from '@/mcp-server/tools/definitions/gbif-search-species.tool.js';
+import { firstText, required, runToolContract } from '../helpers/tool-contract.js';
 import { listedInputSchema as listedWorkerInputSchema } from '../helpers/worker-request.js';
 
 vi.mock('@/services/gbif/gbif-service.js', () => ({
@@ -24,6 +25,11 @@ const listedInputSchema = () =>
   );
 
 describe('gbifGetSpeciesClassification', () => {
+  it('directs callers to the usage record to check for deletion', () => {
+    expect(gbifGetSpeciesClassification.description).toMatch(/no deletion marker/i);
+    expect(gbifGetSpeciesClassification.description).toContain('gbif_get_species');
+  });
+
   const mockGetSpeciesParents = vi.fn();
   const mockGetSpecies = vi.fn();
 
@@ -80,11 +86,11 @@ describe('gbifGetSpeciesClassification', () => {
     const result = await gbifGetSpeciesClassification.handler(input, ctx);
 
     expect(result.classification).toHaveLength(6);
-    expect(result.classification[0].rank).toBe('KINGDOM');
-    expect(result.classification[0].name).toBe('Animalia');
-    expect(result.classification[0].key).toBe(1);
-    expect(result.classification[5].rank).toBe('GENUS');
-    expect(result.classification[5].name).toBe('Parus');
+    expect(required(result.classification[0]).rank).toBe('KINGDOM');
+    expect(required(result.classification[0]).name).toBe('Animalia');
+    expect(required(result.classification[0]).key).toBe(1);
+    expect(required(result.classification[5]).rank).toBe('GENUS');
+    expect(required(result.classification[5]).name).toBe('Parus');
   });
 
   // #29: the chain stops at the immediate parent — the queried taxon is never appended,
@@ -181,7 +187,9 @@ describe('gbifGetSpeciesClassification', () => {
     const ctx = createMockContext({ errors: gbifGetSpeciesClassification.errors });
     const input = gbifGetSpeciesClassification.input.parse({ taxonKey: 999999999999 });
 
-    const err = await gbifGetSpeciesClassification.handler(input, ctx).catch((e: unknown) => e);
+    const err = await Promise.resolve(gbifGetSpeciesClassification.handler(input, ctx)).catch(
+      (e: unknown) => e,
+    );
     expect(err).toMatchObject({ data: { reason: 'invalid_filter' } });
     expect(mockGetSpeciesParents).toHaveBeenCalledWith(999999999999, ctx);
 
@@ -235,7 +243,7 @@ describe('gbifGetSpeciesClassification', () => {
     const input = gbifGetSpeciesClassification.input.parse({ taxonKey: 6 });
     const result = await gbifGetSpeciesClassification.handler(input, ctx);
 
-    expect(result.classification[0].name).toBe('Plantae');
+    expect(required(result.classification[0]).name).toBe('Plantae');
   });
 
   it('handles sparse parent nodes', async () => {
@@ -247,9 +255,9 @@ describe('gbifGetSpeciesClassification', () => {
     const input = gbifGetSpeciesClassification.input.parse({ taxonKey: 200 });
     const result = await gbifGetSpeciesClassification.handler(input, ctx);
 
-    expect(result.classification[0].key).toBe(100);
-    expect(result.classification[0].rank).toBeUndefined();
-    expect(result.classification[0].name).toBeUndefined();
+    expect(required(result.classification[0]).key).toBe(100);
+    expect(required(result.classification[0]).rank).toBeUndefined();
+    expect(required(result.classification[0]).name).toBeUndefined();
   });
 
   /**
@@ -311,7 +319,7 @@ describe('gbifGetSpeciesClassification', () => {
       const blocks = gbifGetSpeciesClassification.format!({
         classification: [{ key: 0, nubKey: 0, rank: 'KINGDOM', name: 'incertae sedis' }],
       });
-      const text = blocks[0].type === 'text' ? blocks[0].text : '';
+      const text = firstText(blocks);
       expect(text).toContain('(Taxon usage key: 0 · Backbone key: 0)');
     });
 
@@ -349,9 +357,12 @@ describe('gbifGetSpeciesClassification', () => {
 
       const { McpError } = await import('@cyanheads/mcp-ts-core/errors');
       mockGetSpecies.mockRejectedValue(new McpError(JsonRpcErrorCode.NotFound, 'Not found'));
-      const err = await gbifGetSpeciesClassification
-        .handler(gbifGetSpeciesClassification.input.parse({ taxonKey: 2147483647 }), ctx)
-        .catch((e: unknown) => e);
+      const err = await Promise.resolve(
+        gbifGetSpeciesClassification.handler(
+          gbifGetSpeciesClassification.input.parse({ taxonKey: 2147483647 }),
+          ctx,
+        ),
+      ).catch((e: unknown) => e);
       expect(err).toMatchObject({ data: { reason: 'not_found' } });
       expect((err as Error).message).toContain('2147483647');
       expect((err as Error).message).not.toMatch(/backbone/i);
@@ -367,7 +378,7 @@ describe('gbifGetSpeciesClassification', () => {
       ],
     };
     const blocks = gbifGetSpeciesClassification.format!(output);
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     expect(text).toContain('KINGDOM');
     expect(text).toContain('Animalia');
     expect(text).toContain('1');

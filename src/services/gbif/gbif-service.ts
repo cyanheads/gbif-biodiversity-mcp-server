@@ -9,11 +9,18 @@ import {
   configurationError,
   JsonRpcErrorCode,
   McpError,
+  serializationError,
   serviceUnavailable,
   timeout,
 } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
-import { createPacer, httpErrorFromResponse, withRetry } from '@cyanheads/mcp-ts-core/utils';
+import {
+  createCounter,
+  createPacer,
+  httpErrorFromResponse,
+  withRetry,
+} from '@cyanheads/mcp-ts-core/utils';
+import { occurrencePredicate } from './occurrence-predicate.js';
 import {
   type ChecklistKey,
   COL_XR_CHECKLIST_KEY,
@@ -31,6 +38,7 @@ import {
   type RawSpeciesMatch,
   type RawSpeciesRecord,
   type RawSpeciesSearchResponse,
+  relatedOccurrencesResponse,
   type TaxonomicStatus,
 } from './types.js';
 
@@ -66,9 +74,20 @@ const SCOPE_DIAGNOSTIC_TIMEOUT_MS = 2_000;
 type RequestOptions = {
   maxRetries?: number;
   timeoutMs?: number;
+  retryDeadlineMs?: number;
+  relatedOccurrenceKey?: number;
   deadline?: AbortSignal;
-  occurrenceSearch?: true;
+  occurrenceSearch?: 'get' | 'longGet' | 'predicate';
+  body?: string;
 };
+
+// A routing threshold, never a rejection limit. GBIF's edge and origin have different URI limits.
+const GET_URL_THRESHOLD = 3700;
+const predicateRequests = createCounter(
+  'gbif.occurrence.predicate.requests',
+  'Occurrence predicate HTTP attempts',
+  '{requests}',
+);
 
 /**
  * How `getFacetLabels` names one kind of bucket key: the path of the record that
@@ -159,9 +178,25 @@ const FACET_LABEL_LOOKUPS = {
  * usable filter explanation, while HTTP 414 identifies a URI that is too long.
  * Both include guidance for reducing the query without quoting the request.
  */
-async function gbifHttpError(response: Response, occurrenceSearch: boolean): Promise<McpError> {
+async function gbifHttpError(
+  response: Response,
+  { occurrenceSearch, relatedOccurrenceKey }: RequestOptions,
+): Promise<McpError> {
   const error = await httpErrorFromResponse(response, { service: 'GBIF API' });
   const data: Record<string, unknown> = { ...error.data };
+
+  if (relatedOccurrenceKey !== undefined && response.status >= 400 && response.status < 500) {
+    return new McpError(
+      error.code,
+      `GBIF returned occurrence ${relatedOccurrenceKey} but rejected the related occurrence lookup (HTTP ${response.status}).`,
+      {
+        ...data,
+        ...(response.status === 400 && { reason: 'invalid_filter' }),
+        recovery: { hint: 'Retry without includeRelated to retrieve the occurrence alone.' },
+      },
+      { cause: error },
+    );
+  }
 
   const body = typeof data.body === 'string' ? data.body.trim() : '';
   const uriTooLong = response.status === 414;
@@ -169,19 +204,30 @@ async function gbifHttpError(response: Response, occurrenceSearch: boolean): Pro
     response.status === 400 &&
     (HTML_RESPONSE.test(body) ||
       /^text\/html(?:;|$)/i.test(response.headers.get('content-type') ?? ''));
-  if (occurrenceSearch && (uriTooLong || htmlBadRequest)) {
+  const vclFailed =
+    occurrenceSearch === 'longGet' &&
+    response.status === 503 &&
+    (response.statusText === 'VCL failed' || body.includes('<title>503 VCL failed</title>'));
+  if (occurrenceSearch && (uriTooLong || htmlBadRequest || vclFailed)) {
     const message = uriTooLong
       ? 'GBIF rejected the occurrence query with HTTP 414 because the URI was too long.'
-      : 'GBIF returned HTTP 400 and did not specify why it rejected the occurrence query.';
+      : vclFailed
+        ? 'GBIF rejected the long occurrence query with HTTP 503 VCL failed.'
+        : 'GBIF returned HTTP 400 and did not specify why it rejected the occurrence query.';
     return new McpError(JsonRpcErrorCode.InvalidParams, message, {
-      ...(uriTooLong ? { status: response.status } : data),
+      ...(uriTooLong || vclFailed ? { status: response.status } : data),
       reason: 'invalid_filter',
       recovery: {
         hint: 'Check the filters and try a shorter query. For geometry, use fewer polygon vertices or less coordinate precision. Use fewer repeated filter values per call when supplying lists.',
       },
     });
   }
-  const explanation = body && !HTML_RESPONSE.test(body) ? body : '';
+  // Proxy errors can reflect the request URI or JSON, including a truncated predicate.
+  const reflected =
+    occurrenceSearch &&
+    (body.includes('/occurrence/search') ||
+      (occurrenceSearch === 'predicate' && body.includes('{')));
+  const explanation = body && !reflected && !HTML_RESPONSE.test(body) ? body : '';
 
   return new McpError(
     error.code,
@@ -195,9 +241,8 @@ async function gbifHttpError(response: Response, occurrenceSearch: boolean): Pro
  * `/occurrence/search` parameters for one filter set — the single table search,
  * count, and facets forward through, so the three send the same query for the
  * same filters. Every supplied value goes out byte-identically, `0` and `false`
- * included; an `undefined` one is not sent. Blank strings never arrive: the tools
- * reject them first, because the endpoint reads a parameter with no value as no
- * filter and answers the unfiltered scope. An array stays an array here, and
+ * included; an `undefined` one is not sent. The tools omit empty strings and
+ * reject whitespace-only values. An array stays an array here, and
  * `buildUrl` sends one repeated parameter per member, in order, which GBIF ORs;
  * an empty one would send nothing, so the tools refuse it first too.
  *
@@ -295,8 +340,8 @@ export class GbifService {
   ): Promise<T> {
     const timeoutMs = opts.timeoutMs ?? this.timeoutMs;
     const { deadline } = opts;
-    const request = async () => {
-      ctx.signal.throwIfAborted();
+    const request = async ({ signal } = { signal: ctx.signal }) => {
+      signal.throwIfAborted();
       const controller = new AbortController();
       /**
        * Abort with a `TimeoutError` DOMException rather than a bare `abort()`.
@@ -311,9 +356,9 @@ export class GbifService {
         'TimeoutError',
       );
       const timeoutId = setTimeout(() => controller.abort(timeoutReason), timeoutMs);
-      // Propagate ctx.signal cancellation; once:true cleans up after each attempt
-      const onAbort = () => controller.abort(ctx.signal.reason);
-      ctx.signal.addEventListener('abort', onAbort, { once: true });
+      // withRetry combines caller cancellation and its total deadline.
+      const onAbort = () => controller.abort(signal.reason);
+      signal.addEventListener('abort', onAbort, { once: true });
       const onDeadline = () => controller.abort(deadline?.reason);
       deadline?.addEventListener('abort', onDeadline, { once: true });
       const rethrowTransportError = (error: unknown): never => {
@@ -323,15 +368,24 @@ export class GbifService {
         throw error;
       };
       try {
+        if (opts.body) {
+          predicateRequests.add(1);
+          ctx.log.info('Searching occurrences with a GBIF predicate');
+        }
         const response = await fetch(url, {
-          headers: { Accept: 'application/json', 'User-Agent': this.userAgent },
+          ...(opts.body && { method: 'POST', body: opts.body }),
+          headers: {
+            Accept: 'application/json',
+            'User-Agent': this.userAgent,
+            ...(opts.body && { 'Content-Type': 'application/json' }),
+          },
           signal: controller.signal,
         }).catch(rethrowTransportError);
         if (!response.ok) {
-          throw await gbifHttpError(response, opts.occurrenceSearch === true);
+          throw await gbifHttpError(response, opts);
         }
         const text = await response.text().catch(rethrowTransportError);
-        if (HTML_RESPONSE.test(text)) {
+        if (opts.relatedOccurrenceKey === undefined && HTML_RESPONSE.test(text)) {
           throw serviceUnavailable('GBIF API returned HTML — likely rate-limited or unavailable.');
         }
         return read(text);
@@ -352,7 +406,7 @@ export class GbifService {
         throw err;
       } finally {
         clearTimeout(timeoutId);
-        ctx.signal.removeEventListener('abort', onAbort);
+        signal.removeEventListener('abort', onAbort);
         deadline?.removeEventListener('abort', onDeadline);
       }
     };
@@ -361,6 +415,7 @@ export class GbifService {
       operation: 'GbifService.getJson',
       baseDelayMs: 1000,
       signal: ctx.signal,
+      ...(opts.retryDeadlineMs !== undefined && { deadlineMs: opts.retryDeadlineMs }),
       ...(opts.maxRetries !== undefined && { maxRetries: opts.maxRetries }),
     });
   }
@@ -534,13 +589,48 @@ export class GbifService {
     },
     ctx: Context,
   ): Promise<RawOccurrenceSearchResponse> {
-    const url = this.buildUrl('/occurrence/search', {
-      ...occurrenceParams(params),
-      limit: params.limit,
-      offset: params.offset,
-    });
-    ctx.log.debug('Searching occurrences', { taxonKey: params.taxonKey, country: params.country });
-    return this.getJson<RawOccurrenceSearchResponse>(url, ctx, { occurrenceSearch: true });
+    return this.occurrencePage(params, ctx, { limit: params.limit, offset: params.offset });
+  }
+
+  private occurrencePage(
+    filters: OccurrenceFilters,
+    ctx: Context,
+    page: {
+      limit: number | undefined;
+      offset?: number | undefined;
+      facet?: string;
+      facetLimit?: number | undefined;
+      facetOffset?: number | undefined;
+    },
+  ): Promise<RawOccurrenceSearchResponse> {
+    const { facet, ...paging } = page;
+    const url = this.buildUrl(
+      '/occurrence/search',
+      facet === undefined
+        ? { ...occurrenceParams(filters), ...paging }
+        : {
+            limit: page.limit,
+            facet,
+            ...occurrenceParams(filters),
+            facetLimit: page.facetLimit,
+            facetOffset: page.facetOffset,
+          },
+    );
+    const long = url.length > GET_URL_THRESHOLD;
+    const post = long && occurrencePredicate(filters);
+    if (post) {
+      return this.getJson(this.buildUrl('/occurrence/search/predicate'), ctx, {
+        occurrenceSearch: 'predicate',
+        body: JSON.stringify({
+          ...post,
+          ...paging,
+          offset: page.offset ?? 0,
+          ...(facet !== undefined && { facets: [facet] }),
+        }),
+      });
+    }
+    ctx.log.debug('Searching occurrences', { facet });
+    return this.getJson(url, ctx, { occurrenceSearch: long ? 'longGet' : 'get' });
   }
 
   /**
@@ -571,7 +661,6 @@ export class GbifService {
     },
     ctx: Context,
   ): Promise<number> {
-    ctx.log.debug('Counting occurrences', { taxonKey: params.taxonKey });
     const hasCoordinate = params.hasCoordinate ?? params.isGeoreferenced;
     const raw = await this.searchOccurrences(
       { ...params, ...(hasCoordinate !== undefined && { hasCoordinate }), limit: 0 },
@@ -580,10 +669,29 @@ export class GbifService {
     return raw.count ?? 0;
   }
 
-  getOccurrence(occurrenceKey: number, ctx: Context): Promise<RawOccurrenceRecord> {
+  getOccurrence(
+    occurrenceKey: number,
+    ctx: Context,
+    includeRelated = false,
+  ): Promise<RawOccurrenceRecord> {
     const url = this.buildUrl(`/occurrence/${occurrenceKey}`);
     ctx.log.debug('Fetching occurrence record', { occurrenceKey });
-    return this.getJson<RawOccurrenceRecord>(url, ctx);
+    // Reserve time for the optional lookup and delivery within a 60 s client deadline.
+    return this.getJson<RawOccurrenceRecord>(
+      url,
+      ctx,
+      includeRelated ? { retryDeadlineMs: 50_000 } : {},
+    );
+  }
+
+  /** Only after detail succeeds. GBIF also returns an empty list for unknown keys. */
+  async getRelatedOccurrences(occurrenceKey: number, ctx: Context) {
+    const url = this.buildUrl(`/occurrence/${occurrenceKey}/experimental/related`);
+    const response = await this.supplementaryJson(url, ctx, relatedOccurrencesResponse, {
+      timeoutMs: Math.min(this.timeoutMs, 3_000),
+      relatedOccurrenceKey: occurrenceKey,
+    });
+    return response?.relatedOccurrences;
   }
 
   getOccurrenceFacets(
@@ -594,15 +702,12 @@ export class GbifService {
     },
     ctx: Context,
   ): Promise<RawOccurrenceSearchResponse> {
-    const url = this.buildUrl('/occurrence/search', {
+    return this.occurrencePage(params, ctx, {
       limit: 0,
       facet: params.facet,
-      ...occurrenceParams(params),
       facetLimit: params.facetLimit,
       facetOffset: params.facetOffset,
     });
-    ctx.log.debug('Fetching occurrence facets', { facet: params.facet });
-    return this.getJson<RawOccurrenceSearchResponse>(url, ctx, { occurrenceSearch: true });
   }
 
   /**
@@ -748,16 +853,34 @@ export class GbifService {
    * retries, short deadline). Operational failures leave the count unavailable;
    * cancellation, invalid responses and programming failures still propagate.
    */
-  async getDatasetOccurrenceCount(datasetKey: string, ctx: Context): Promise<number | undefined> {
+  getDatasetOccurrenceCount(datasetKey: string, ctx: Context): Promise<number | undefined> {
     const url = this.buildUrl('/occurrence/count', { datasetKey });
+    return this.supplementaryJson(url, ctx, z.number().int().nonnegative(), {
+      timeoutMs: RECORD_COUNT_TIMEOUT_MS,
+    });
+  }
+
+  /** Only an unavailable service can leave a requested supplement absent. */
+  private async supplementaryJson<T>(
+    url: string,
+    ctx: Context,
+    schema: z.ZodType<T>,
+    opts: Pick<RequestOptions, 'timeoutMs' | 'relatedOccurrenceKey'>,
+  ): Promise<T | undefined> {
     try {
-      const value = await this.getJson<unknown>(url, ctx, {
-        maxRetries: 0,
-        timeoutMs: RECORD_COUNT_TIMEOUT_MS,
-      });
-      return z.number().int().nonnegative().parse(value);
+      const value = await this.getJson<unknown>(url, ctx, { maxRetries: 0, ...opts });
+      ctx.signal.throwIfAborted();
+      return schema.parse(value);
     } catch (err) {
       ctx.signal.throwIfAborted();
+      if (
+        opts.relatedOccurrenceKey !== undefined &&
+        (err instanceof SyntaxError || err instanceof z.ZodError)
+      ) {
+        throw serializationError('GBIF returned a malformed supplementary response.', undefined, {
+          cause: err,
+        });
+      }
       if (
         !(
           err instanceof McpError &&
@@ -769,10 +892,7 @@ export class GbifService {
         )
       )
         throw err;
-      ctx.log.debug('Dataset occurrence count unavailable', {
-        datasetKey,
-        error: err instanceof Error ? err.message : String(err),
-      });
+      ctx.log.debug('Supplementary GBIF lookup unavailable', { code: err.code });
       return;
     }
   }

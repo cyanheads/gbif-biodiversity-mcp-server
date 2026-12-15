@@ -5,11 +5,11 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { getServerConfig } from '@/config/server-config.js';
 import { getGbifService } from '@/services/gbif/gbif-service.js';
 import {
   COL_XR_CHECKLIST_KEY,
   type FacetLabelKind,
-  IUCN_RED_LIST_CATEGORY_VALUES,
   OCCURRENCE_STATUS_VALUES,
 } from '@/services/gbif/types.js';
 import { COUNTRY_FILTER_FORMS, countryValue, normalizeCountryFilters } from '../country-filters.js';
@@ -19,7 +19,6 @@ import {
   countryFilter,
   escapeMarkdownText,
   exactCoordinateMatchNotice,
-  IUCN_CATEGORY_FILTER_DESCRIPTION,
   IUCN_CATEGORY_NOTICE,
   isColTaxonKey,
   isGbifUuid,
@@ -29,7 +28,9 @@ import {
   occurrenceScope,
   occurrenceScopeSchema,
   occurrenceStatusNotice,
+  omitEmptyFilters,
   sharedOccurrenceFilterFields,
+  TAXON_KEY_LIMIT,
   taxonKeyFilter,
 } from '../utils.js';
 
@@ -135,12 +136,14 @@ const LABEL_DEADLINE_SECONDS = LABEL_DEADLINE_MS / 1000;
 
 /** GBIF rejects larger start offsets even if the requested page would be empty. */
 const FACET_MAX_OFFSET = 10_000;
-const FACET_MAX_LIMIT = 100;
+// GBIF serves at most 1,000 buckets on GET. Reserve the last one for lookahead on both routes.
+const FACET_MAX_LIMIT = 999;
+const LABELED_MAX_LIMIT = 100;
 const FACET_NARROWING =
   'Narrow the scope and page each part from facetOffset 0 with the other filters unchanged. For GENUS_KEY or SPECIES_KEY, split by a class or order taxonKey from gbif_match_species (checklistTaxonKey under the Catalogue of Life checklistKey). To split by country, year, basisOfRecord, or a datasetKey from a DATASET_KEY facet, combine counts for buckets that recur across disjoint parts.';
 
 /** Keep successive addresses contiguous where the next start is still reachable. */
-function facetContinuation(offset: number, limit: number): string {
+function facetContinuation(offset: number, limit: number, maximum: number): string {
   const nextOffset = offset + limit;
   const prefix = `Showing ${limit} facet values; more remain.`;
   if (nextOffset >= FACET_MAX_OFFSET + FACET_MAX_LIMIT) {
@@ -148,12 +151,14 @@ function facetContinuation(offset: number, limit: number): string {
   }
   if (nextOffset > FACET_MAX_OFFSET) {
     const overlap = nextOffset - FACET_MAX_OFFSET;
-    return `${prefix} Re-call with facetOffset ${FACET_MAX_OFFSET} and facetLimit ${FACET_MAX_LIMIT} for the final reachable page. Its first ${overlap} values overlap this page.`;
+    const page =
+      overlap === LABELED_MAX_LIMIT && maximum === LABELED_MAX_LIMIT
+        ? `${FACET_MAX_LIMIT} without includeLabels`
+        : String(maximum);
+    return `${prefix} Re-call with facetOffset ${FACET_MAX_OFFSET} and facetLimit ${page} for the final reachable page. Its first ${overlap} values overlap this page.`;
   }
   const nextLimit =
-    nextOffset === FACET_MAX_OFFSET
-      ? FACET_MAX_LIMIT
-      : Math.min(limit, FACET_MAX_OFFSET - nextOffset);
+    nextOffset === FACET_MAX_OFFSET ? maximum : Math.min(limit, FACET_MAX_OFFSET - nextOffset);
   const limitChange = nextLimit === limit ? '' : ` and facetLimit ${nextLimit}`;
   return `${prefix} Re-call with facetOffset ${nextOffset}${limitChange} for the next page.`;
 }
@@ -161,26 +166,20 @@ function facetContinuation(offset: number, limit: number): string {
 export const gbifOccurrenceFacets = tool('gbif_occurrence_facets', {
   title: 'Occurrence Facet Aggregation',
   description:
-    'Aggregate occurrence counts across a dimension (COUNTRY, STATE_PROVINCE, YEAR, BASIS_OF_RECORD, DATASET_KEY, KINGDOM_KEY, etc.). Returns one page of facet values ranked by count descending — the top facetLimit at facetOffset 0, a later slice of the same ranking past that. No record payloads returned. Core tool for distribution analysis and trend queries: "which countries have the most records for this species?", "how has observation volume changed since 2010?". Key and GADM dimensions (KINGDOM_KEY through SPECIES_KEY, DATASET_KEY, PUBLISHING_ORG, GADM_LEVEL_0_GID through GADM_LEVEL_3_GID) return bare keys; includeLabels names the taxon, dataset, publishing organization, or administrative area behind each one on the page. Scope the aggregation with taxonKey (or checklistTaxonKey with checklistKey, for a Catalogue of Life key), country, publishingCountry, stateProvince, gadmGid, year, month or a month range, eventDate (a date or date range), scientificName, latitude/longitude ranges, hasCoordinate, hasGeospatialIssue, isInCluster, coordinateUncertaintyInMeters, elevation and depth ranges, geometry and geoDistance (a radius around a point; all spatial filters intersect), basisOfRecord, datasetKey, publishingOrg, catalogNumber, institutionCode, recordedBy, mediaType, typeStatus, establishmentMeans, license, occurrenceStatus, or iucnRedListCategory filters. country, basisOfRecord, taxonKey, and checklistTaxonKey each take one value or an array: values within one filter are OR-ed, so an array aggregates into one ranking, and different filters still intersect, except that GBIF unions a taxon key with scientificName. Also the way to split a result set too large for gbif_search_occurrences to page (offset+limit caps at 100,001): facet by DATASET_KEY, then search each datasetKey on its own. Aggregates sightings only by default, matching gbif_search_occurrences and gbif_count_occurrences; to measure the presence/absence split itself, pass facet OCCURRENCE_STATUS with occurrenceStatus ANY.',
+    'Aggregate occurrence counts across a dimension (COUNTRY, STATE_PROVINCE, YEAR, BASIS_OF_RECORD, DATASET_KEY, KINGDOM_KEY, etc.). Returns one page of facet values ranked by count descending — the top facetLimit at facetOffset 0, a later slice of the same ranking past that. No record payloads returned. Core tool for distribution analysis and trend queries: "which countries have the most records for this species?", "how has observation volume changed since 2010?". Key and GADM dimensions (KINGDOM_KEY through SPECIES_KEY, DATASET_KEY, PUBLISHING_ORG, GADM_LEVEL_0_GID through GADM_LEVEL_3_GID) return bare keys; includeLabels names the taxon, dataset, publishing organization, or administrative area behind each one on the page. Scope the aggregation with taxonKey (or checklistTaxonKey with checklistKey, for a Catalogue of Life key), country, publishingCountry, stateProvince, gadmGid, year, month or a month range, eventDate (a date or date range), scientificName, latitude/longitude ranges, hasCoordinate, hasGeospatialIssue, isInCluster, coordinateUncertaintyInMeters, elevation and depth ranges, geometry and geoDistance (a radius around a point; all spatial filters intersect), basisOfRecord, datasetKey, publishingOrg, catalogNumber, institutionCode, recordedBy, mediaType, typeStatus, establishmentMeans, license, occurrenceStatus, or iucnRedListCategory filters. country, basisOfRecord, taxonKey, checklistTaxonKey, mediaType, typeStatus, establishmentMeans, license, and iucnRedListCategory each take one value or an array: values within one filter are OR-ed, so an array aggregates into one ranking, and different filters still intersect, except that GBIF unions a taxon key with scientificName. Also the way to split a result set too large for gbif_search_occurrences to page (offset+limit caps at 100,001): facet by DATASET_KEY, then search each datasetKey on its own. Aggregates sightings only by default, matching gbif_search_occurrences and gbif_count_occurrences; to measure the presence/absence split itself, pass facet OCCURRENCE_STATUS with occurrenceStatus ANY.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     scientificName: z
       .string()
       .optional()
       .describe(
-        'Scientific name, which GBIF resolves to its accepted taxon, so a synonym scopes the records of that taxon; a name shared across kingdoms, such as Oenanthe (a bird genus and a plant genus), matches nothing — use taxonKey from gbif_match_species with kingdom set for one. With taxonKey GBIF takes their union (OR), not their intersection, yet a name GBIF cannot resolve (one shared across kingdoms, or one it does not know) empties the combined aggregation, the taxonKey records included. Omit to leave names unfiltered; blank or whitespace-only is rejected.',
+        'Scientific name, which GBIF resolves to its accepted taxon, so a synonym scopes the records of that taxon; a name shared across kingdoms, such as Oenanthe (a bird genus and a plant genus), matches nothing — use taxonKey from gbif_match_species with kingdom set for one. With taxonKey GBIF takes their union (OR), not their intersection, yet a name GBIF cannot resolve (one shared across kingdoms, or one it does not know) empties the combined aggregation, the taxonKey records included. An empty string leaves this filter unset. Whitespace alone is invalid.',
       ),
     hasCoordinate: z
       .boolean()
       .optional()
       .describe(
         'True includes records with coordinates; false only records without coordinates. Omit for both.',
-      ),
-    isInCluster: z
-      .boolean()
-      .optional()
-      .describe(
-        'True includes likely duplicates; false excludes them. Omit to include all records. GBIF exposes membership only, with no cluster identifier.',
       ),
     facet: z
       .enum(FACET_VALUES)
@@ -190,23 +189,23 @@ export const gbifOccurrenceFacets = tool('gbif_occurrence_facets', {
     taxonKey: taxonKeyFilter()
       .optional()
       .describe(
-        'Backbone taxon key to scope the aggregation, or an array of up to 100 keys to aggregate records of any of them into one ranking. Matches the given taxon and all descendant taxa (subspecies, varieties, etc.). Rejected under checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b — scope by a Catalogue of Life key with checklistTaxonKey there.',
+        `Backbone taxon key to scope the aggregation, or an array of up to ${TAXON_KEY_LIMIT} keys to aggregate records of any of them into one ranking. Matches the given taxon and all descendant taxa (subspecies, varieties, etc.). Rejected under checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b — scope by a Catalogue of Life key with checklistTaxonKey there.`,
       ),
     country: countryFilter()
       .optional()
       .describe(
-        `Where the occurrence was recorded. Use publishingCountry to filter by the publisher's country. Pass one country or an array to aggregate records from any member. Use a value from a COUNTRY facet to drill into that bucket. ${COUNTRY_FILTER_FORMS}`,
+        `Where the occurrence was recorded. Use publishingCountry to filter by the publisher's country. Pass one country or a nonempty array of nonblank countries to aggregate records from any member. Use a value from a COUNTRY facet to drill into that bucket. ${COUNTRY_FILTER_FORMS} An empty string leaves this filter unset. Whitespace alone is invalid.`,
       ),
     publishingCountry: countryValue
       .optional()
       .describe(
-        `Country of the organization that published the record. Use country for where the occurrence was observed. Use a value from a PUBLISHING_COUNTRY facet to drill into that bucket. ${COUNTRY_FILTER_FORMS}`,
+        `Country of the organization that published the record. Use country for where the occurrence was observed. Use a value from a PUBLISHING_COUNTRY facet to drill into that bucket. ${COUNTRY_FILTER_FORMS} An empty string leaves this filter unset. Whitespace alone is invalid.`,
       ),
     stateProvince: z
       .string()
       .optional()
       .describe(
-        'State, province, or first-level administrative division, matched as a verbatim string — exact and case-sensitive. Pass back a value this tool returned under facet STATE_PROVINCE rather than a guessed one: GBIF stores what each dataset recorded without normalizing it, so "England", "England - Greater London", and "Greater London" are three distinct values, "england" is none of them, and an unmatched value aggregates zero records rather than erroring. Omit the field to aggregate across every state or province — a blank or whitespace-only value is rejected rather than dropped, because GBIF answers one with the unfiltered aggregation.',
+        'State, province, or first-level administrative division, matched as a verbatim string — exact and case-sensitive. Pass back a value this tool returned under facet STATE_PROVINCE rather than a guessed one: GBIF stores what each dataset recorded without normalizing it, so "England", "England - Greater London", and "Greater London" are three distinct values, "england" is none of them, and an unmatched value aggregates zero records rather than erroring. An empty string leaves this filter unset. Whitespace alone is invalid.',
       ),
     basisOfRecord: basisOfRecordFilter()
       .optional()
@@ -217,13 +216,13 @@ export const gbifOccurrenceFacets = tool('gbif_occurrence_facets', {
       .string()
       .optional()
       .describe(
-        'WKT polygon to scope the aggregation to a geographic area (e.g., POLYGON((8 47, 9 47, 9 48, 8 48, 8 47))). Coordinates are longitude latitude. All supplied spatial filters intersect: decimalLatitude and decimalLongitude remain active and restrict results to the overlap. Omit the field to aggregate everywhere — a blank or whitespace-only value is rejected rather than dropped, because GBIF answers one with the unfiltered aggregation.',
+        'WKT polygon to scope the aggregation to a geographic area (e.g., POLYGON((8 47, 9 47, 9 48, 8 48, 8 47))). Coordinates are longitude latitude. All supplied spatial filters intersect: decimalLatitude and decimalLongitude remain active and restrict results to the overlap. An empty string leaves this filter unset. Whitespace alone is invalid.',
       ),
     datasetKey: z
       .string()
       .optional()
       .describe(
-        'Scope the aggregation to a single dataset by its GBIF dataset UUID (8-4-4-4-12 hex). Obtain one from gbif_search_datasets, gbif_get_dataset, a DATASET_KEY facet, or the datasetKey field on an occurrence record. Omit the field to aggregate across every dataset — an empty string is rejected rather than read as no scope, because GBIF answers a blank datasetKey with the unfiltered aggregation.',
+        'Scope the aggregation to a single dataset by its GBIF dataset UUID (8-4-4-4-12 hex). Obtain one from gbif_search_datasets, gbif_get_dataset, a DATASET_KEY facet, or the datasetKey field on an occurrence record. An empty string leaves this filter unset. Whitespace alone is invalid.',
       ),
     occurrenceStatus: z
       .enum(OCCURRENCE_STATUS_VALUES)
@@ -231,27 +230,25 @@ export const gbifOccurrenceFacets = tool('gbif_occurrence_facets', {
       .describe(
         'Presence/absence scope. Defaults to PRESENT so the aggregation counts sightings, not the surveys that looked and found nothing, and agrees with gbif_count_occurrences on the same filters. Use ANY for both — required to see both buckets when facet is OCCURRENCE_STATUS — or ABSENT for non-observations alone. DETECTED and NOT_DETECTED, the spelling records and OCCURRENCE_STATUS buckets carry, select the same records as PRESENT and ABSENT and are sent as given.',
       ),
-    iucnRedListCategory: z
-      .enum(IUCN_RED_LIST_CATEGORY_VALUES)
-      .optional()
-      .describe(IUCN_CATEGORY_FILTER_DESCRIPTION),
     ...sharedOccurrenceFilterFields(),
     facetLimit: readLimitSchema(z.number().int().min(1), FACET_MAX_LIMIT)
       .default(10)
-      .describe('Maximum number of facet values to return (default 10, max 100).'),
+      .describe(
+        `Maximum facet values to return (default 10, up to ${FACET_MAX_LIMIT}). On dimensions with label lookups, includeLabels limits the page to ${LABELED_MAX_LIMIT}. Larger requests are clamped with a notice or rejected when clamping is disabled.`,
+      ),
     facetOffset: z
       .number()
       .int()
       .min(0)
       .default(0)
       .describe(
-        'Zero-based start in the ranked facet values, from 0 through 10,000. Larger starting offsets fail as pagination_cap_exceeded. Follow the notice for the next facetOffset and any adjusted facetLimit. The page starting at 10,000 can return 100 values. Narrow the scope and start at 0 to reach buckets beyond that page.',
+        'Zero-based start in the ranked facet values, from 0 through 10,000. Larger starting offsets fail as pagination_cap_exceeded. Follow the notice for the next facetOffset and any adjusted facetLimit. The page starting at 10,000 can return 999 values, or 100 with label lookups. Narrow the scope and start at 0 to reach buckets beyond that page.',
       ),
     includeLabels: z
       .boolean()
       .default(false)
       .describe(
-        `True names what each bucket on the returned page identifies with a label: the canonicalName for a KINGDOM_KEY, PHYLUM_KEY, CLASS_KEY, ORDER_KEY, FAMILY_KEY, GENUS_KEY, or SPECIES_KEY bucket, read from the Catalogue of Life when checklistKey selects it and from the Backbone otherwise; the dataset title for a DATASET_KEY bucket; the organization title for a PUBLISHING_ORG bucket; the administrative area's name for a GADM_LEVEL_0_GID, GADM_LEVEL_1_GID, GADM_LEVEL_2_GID, or GADM_LEVEL_3_GID bucket. Costs one extra GBIF request per bucket, up to facetLimit, all bounded by one ${LABEL_DEADLINE_SECONDS} s deadline; a bucket whose lookup fails, finds no name, or misses the deadline comes back without a label and is counted in notice. The other dimensions are codes or values that read as they are, and it looks nothing up for them. Leave it false when keys are enough, as when partitioning by DATASET_KEY.`,
+        `True names what each bucket on the returned page identifies with a label: the canonicalName for a KINGDOM_KEY, PHYLUM_KEY, CLASS_KEY, ORDER_KEY, FAMILY_KEY, GENUS_KEY, or SPECIES_KEY bucket, read from the Catalogue of Life when checklistKey selects it and from the Backbone otherwise; the dataset title for a DATASET_KEY bucket; the organization title for a PUBLISHING_ORG bucket; the administrative area's name for a GADM_LEVEL_0_GID, GADM_LEVEL_1_GID, GADM_LEVEL_2_GID, or GADM_LEVEL_3_GID bucket. Costs one extra GBIF request per bucket, up to the applied facetLimit (at most ${LABELED_MAX_LIMIT} on a labeled page), all bounded by one ${LABEL_DEADLINE_SECONDS} s deadline; a bucket whose lookup fails, finds no name, or misses the deadline comes back without a label and is counted in notice. The other dimensions are codes or values that read as they are, and it looks nothing up for them. Leave it false when keys are enough, as when partitioning by DATASET_KEY.`,
       ),
   }),
   output: z.object({
@@ -280,7 +277,7 @@ export const gbifOccurrenceFacets = tool('gbif_occurrence_facets', {
   // Agent-facing context — reaches both structuredContent and content[].
   enrichment: {
     scope: occurrenceScopeSchema,
-    facetLimit: z.number().describe('Maximum facet values requested.'),
+    facetLimit: z.number().describe('Maximum facet values applied to this page after any clamp.'),
     facetOffset: z.number().describe('Zero-based offset applied to the ranked facet values.'),
     truncated: z
       .boolean()
@@ -318,22 +315,36 @@ export const gbifOccurrenceFacets = tool('gbif_occurrence_facets', {
       reason: 'pagination_cap_exceeded',
       code: JsonRpcErrorCode.ValidationError,
       when: 'facetOffset exceeds 10,000, the maximum start offset GBIF allows.',
-      recovery: `Keep facetOffset at most 10,000. The final page can return up to 100 buckets starting at 10,000. ${FACET_NARROWING}`,
+      recovery: `Keep facetOffset at most 10,000. The final page can return up to ${FACET_MAX_LIMIT} buckets (${LABELED_MAX_LIMIT} with label lookups) starting at 10,000. ${FACET_NARROWING}`,
     },
     {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.InvalidParams,
-      when: 'A string scope filter or a member of the country or checklistTaxonKey array was supplied blank or whitespace-only, decimalLatitude, decimalLongitude, coordinateUncertaintyInMeters, elevation, depth, year, month, or eventDate is a bare "*", coordinateUncertaintyInMeters, year, month, elevation, or depth has whitespace between a "*" end and the comma, geoDistance is not latitude,longitude,distance with the distance in a lowercase km or m unit, datasetKey or publishingOrg is not an 8-4-4-4-12 hex UUID, gadmGid holds a character other than an uppercase letter, digit, dot, or underscore, a checklistTaxonKey key holds a character other than an uppercase letter or digit, taxonKey was supplied under checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b or checklistTaxonKey without it, typeStatus or establishmentMeans names no concept in its GBIF vocabulary, country or publishingCountry names no country in the GBIF vocabulary, or GBIF rejected another filter as malformed.',
+      when: 'With clamping disabled, facetLimit exceeds 100 on a dimension with label lookups enabled. A string scope filter contains only whitespace or a country, typeStatus, establishmentMeans, or checklistTaxonKey array contains a blank member, decimalLatitude, decimalLongitude, coordinateUncertaintyInMeters, elevation, depth, year, month, or eventDate is a bare "*", coordinateUncertaintyInMeters, year, month, elevation, or depth has whitespace between a "*" end and the comma, geoDistance is not latitude,longitude,distance with the distance in a lowercase km or m unit, datasetKey or publishingOrg is not an 8-4-4-4-12 hex UUID, gadmGid holds a character other than an uppercase letter, digit, dot, or underscore, a checklistTaxonKey key holds a character other than an uppercase letter or digit, taxonKey was supplied under checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b or checklistTaxonKey without it, a typeStatus or establishmentMeans value names no concept in its GBIF vocabulary, country or publishingCountry names no country in the GBIF vocabulary, or GBIF rejected another filter as malformed.',
       recovery:
-        'The message names the rejected value. A blank scope filter is not a way to skip one — omit the field instead. Otherwise correct that one filter: geometry is a closed WKT ring in longitude latitude order, geoDistance is latitude,longitude,distance with the distance ending in km or m ("38.17,-3.95,25km"), year, month, and eventDate are a single value or "min,max", where "*" may stand for an open end ("*,1990", "2020,*", written with no whitespace between the "*" and the comma) but never for the whole value, the coordinate ranges are "min,max" (a value without a comma matches only that exact value), and so are elevation and depth, datasetKey is a UUID from gbif_search_datasets, publishingOrg is an organization UUID from gbif_search_publishers, gadmGid is an uppercase GADM GID such as ESP.1_1 from a GADM_LEVEL_0_GID through GADM_LEVEL_3_GID facet or the gadm field of gbif_get_occurrence, taxonKey takes a Backbone key and checklistTaxonKey a Catalogue of Life key such as 3WSJV from gbif_match_species, the second only with checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b and the first only without it, typeStatus and establishmentMeans take a concept the message lists or a TYPE_STATUS or ESTABLISHMENT_MEANS bucket, and country and publishingCountry take GBIF codes, exact titles, or enum names, ignoring case. Take a canonical code from a COUNTRY or PUBLISHING_COUNTRY facet.',
+        'The message names the rejected value. For a labeled page, set facetLimit to at most 100 or omit includeLabels. To skip a text filter, omit it or send an empty string. Remove blank array members. Otherwise correct that one filter: geometry is a closed WKT ring in longitude latitude order, geoDistance is latitude,longitude,distance with the distance ending in km or m ("38.17,-3.95,25km"), year, month, and eventDate are a single value or "min,max", where "*" may stand for an open end ("*,1990", "2020,*", written with no whitespace between the "*" and the comma) but never for the whole value, the coordinate ranges are "min,max" (a value without a comma matches only that exact value), and so are elevation and depth, datasetKey is a UUID from gbif_search_datasets, publishingOrg is an organization UUID from gbif_search_publishers, gadmGid is an uppercase GADM GID such as ESP.1_1 from a GADM_LEVEL_0_GID through GADM_LEVEL_3_GID facet or the gadm field of gbif_get_occurrence, taxonKey takes a Backbone key and checklistTaxonKey a Catalogue of Life key such as 3WSJV from gbif_match_species, the second only with checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b and the first only without it, each typeStatus and establishmentMeans value must be a concept the message lists or a TYPE_STATUS or ESTABLISHMENT_MEANS bucket, and country and publishingCountry take GBIF codes, exact titles, or enum names, ignoring case. Take a canonical code from a COUNTRY or PUBLISHING_COUNTRY facet.',
     },
   ],
 
   async handler(input, ctx) {
-    const { facet, facetLimit: requestedLimit, facetOffset, includeLabels, ...filters } = input;
+    const {
+      facet,
+      facetLimit: requestedLimit,
+      facetOffset,
+      includeLabels,
+      ...filters
+    } = omitEmptyFilters(input);
+    const facetKind = includeLabels ? LABELED_FACETS[facet] : undefined;
+    const maximum = facetKind ? LABELED_MAX_LIMIT : FACET_MAX_LIMIT;
+    if (facetKind && requestedLimit > maximum && !getServerConfig().clampReadLimits) {
+      throw ctx.fail(
+        'invalid_filter',
+        `facetLimit ${requestedLimit} exceeds ${maximum} for ${facet} with includeLabels. Omit includeLabels to request up to ${FACET_MAX_LIMIT} values.`,
+      );
+    }
     const clamp = clampReadLimit(
       requestedLimit,
-      FACET_MAX_LIMIT,
+      maximum,
       'gbif_occurrence_facets',
       'facetLimit',
       ctx,
@@ -356,7 +367,6 @@ export const gbifOccurrenceFacets = tool('gbif_occurrence_facets', {
     );
     const normalizedFilters = { ...filters, ...countries };
     const service = getGbifService();
-    const facetKind = includeLabels ? LABELED_FACETS[facet] : undefined;
     // The checklist says whose key a taxon bucket is, never its shape: 8288 is a COL genus and a Backbone family.
     const labelKind =
       facetKind === 'taxon' && filters.checklistKey === COL_XR_CHECKLIST_KEY
@@ -406,6 +416,9 @@ export const gbifOccurrenceFacets = tool('gbif_occurrence_facets', {
     const hasMore = buckets.length > facetLimit;
     const notice = [
       clamp.notice,
+      clamp.notice &&
+        labelKind &&
+        `Omit includeLabels to request up to ${FACET_MAX_LIMIT} values per page.`,
       ...countryNotices,
       filters.iucnRedListCategory && IUCN_CATEGORY_NOTICE,
       counts.length === 0
@@ -415,7 +428,7 @@ export const gbifOccurrenceFacets = tool('gbif_occurrence_facets', {
             ? 'No facet values returned. The filter combination matched zero occurrences.'
             : 'No facet values returned. The facet dimension has no data for the given scope.'
         : undefined,
-      hasMore ? facetContinuation(facetOffset, counts.length) : undefined,
+      hasMore ? facetContinuation(facetOffset, counts.length, maximum) : undefined,
       labelKind && unlabeled > 0
         ? `${unlabeled} of ${counts.length} buckets carry no label: the name lookup for each failed, found no name, or did not finish within the ${LABEL_DEADLINE_SECONDS} s label deadline. The keys are exact; ${LABEL_KINDS[labelKind].lookup}.`
         : undefined,

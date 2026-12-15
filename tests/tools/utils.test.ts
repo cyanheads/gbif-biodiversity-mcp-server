@@ -244,7 +244,7 @@ describe('fromChecklistMatch', () => {
       synonym: true,
     });
 
-    // No CLASS node in this classification, so no class; ranks off the seven are dropped.
+    // DOMAIN stays separate from the seven public ranks. No CLASS node, so no class.
     expect(answer).toStrictEqual({
       kind: 'match',
       taxon: {
@@ -256,6 +256,7 @@ describe('fromChecklistMatch', () => {
         rank: 'SPECIES',
         status: 'SYNONYM',
         acceptedName: 'Leucanthemum vulgare vulgare',
+        domain: 'Eukaryota',
         classification: {
           kingdom: 'Plantae',
           phylum: 'Tracheophyta',
@@ -893,6 +894,24 @@ describe('occurrenceFilterViolation', () => {
     for (const concept of concepts) expect(violation).toContain(concept);
   });
 
+  it('checks every concept, including the last and blank members, without narrowing the union', () => {
+    for (const [field, vocabulary] of [
+      ['typeStatus', TYPE_STATUS_VALUES],
+      ['establishmentMeans', ESTABLISHMENT_MEANS_VALUES],
+    ] as const) {
+      const values = vocabulary.map((v) => ` ${v.toUpperCase()} `);
+      expect(occurrenceFilterViolation({ [field]: values })).toBeUndefined();
+      expect(occurrenceFilters({ [field]: values, occurrenceStatus: 'ANY' })).toEqual({
+        [field]: vocabulary,
+      });
+      for (const bad of ['', ' ', 'unknown']) {
+        const input = { [field]: [...values, bad] };
+        expect(occurrenceFilterViolation(input)).toContain(`${field}[${values.length}]`);
+        expect(() => occurrenceFilters({ ...input, occurrenceStatus: 'ANY' })).toThrow(field);
+      }
+    }
+  });
+
   it('checks the bare "*" before the keys and concepts, after blanks', () => {
     expect(
       occurrenceFilterViolation({ decimalLatitude: '*', typeStatus: 'x', publishingOrg: 'x' }),
@@ -905,7 +924,7 @@ describe('occurrenceFilterViolation', () => {
   it.each(blankable)('names %s when it is blank or whitespace-only', (field) => {
     for (const blank of ['', '   ', '\t\n']) {
       expect(occurrenceFilterViolation({ [field]: blank })).toBe(
-        `${field} was supplied blank. Omit the field to leave it unfiltered — a blank value is not a way to skip a filter.`,
+        `${field} was supplied blank. Omit the field or supply a nonblank value.`,
       );
     }
   });
@@ -976,7 +995,7 @@ describe('occurrenceFilterViolation', () => {
     expect(violation).toContain('unrelated taxon');
   });
 
-  it.each([undefined, BACKBONE_CHECKLIST_KEY])(
+  it.each([undefined, BACKBONE_CHECKLIST_KEY] as const)(
     'rejects checklistTaxonKey under checklistKey %s',
     (checklistKey) => {
       for (const input of [
@@ -995,7 +1014,7 @@ describe('occurrenceFilterViolation', () => {
   it.each(['3wsjv', ' 3WSJV', '3WSJV ', '3WSJV\n', '3WS-JV', 'Lynx pardinus', '3WSJV;', 'É8288'])(
     'rejects checklistTaxonKey %j outside the key alphabet, before the pairing',
     (checklistTaxonKey) => {
-      for (const checklistKey of [COL_XR_CHECKLIST_KEY, undefined]) {
+      for (const checklistKey of [COL_XR_CHECKLIST_KEY, undefined] as const) {
         const violation = occurrenceFilterViolation({ checklistTaxonKey, checklistKey }) as string;
         expect(violation).toContain(`checklistTaxonKey "${checklistTaxonKey}"`);
         expect(violation).toContain('uppercase letters and digits');
@@ -1421,13 +1440,14 @@ describe('one value or several (#98)', () => {
       expect(month.safeParse(outside).success, String(outside)).toBe(false);
   });
 
-  /** 218 seven-digit keys fit GBIF's URL ceiling and 219 draw HTTP 400, so the cap sits well inside it. */
   it.each(['taxonKey', 'checklistTaxonKey'] as const)(
-    '%s takes up to 100 members and refuses 101',
+    '%s takes up to 1000 members and refuses 1001 without truncation',
     (field) => {
       const { schema, good } = fields[field]!;
       expect(schema().safeParse(Array.from({ length: 100 }, () => good[0])).success).toBe(true);
-      expect(schema().safeParse(Array.from({ length: 101 }, () => good[0])).success).toBe(false);
+      expect(schema().safeParse(Array.from({ length: 101 }, () => good[0])).success).toBe(true);
+      expect(schema().safeParse(Array.from({ length: 1000 }, () => good[0])).success).toBe(true);
+      expect(schema().safeParse(Array.from({ length: 1001 }, () => good[0])).success).toBe(false);
     },
   );
 
@@ -1446,7 +1466,7 @@ describe('one value or several (#98)', () => {
       { checklistKey: COL_XR_CHECKLIST_KEY, checklistTaxonKey: ['8288'] },
       { taxonKey: [2435261, 2435246] },
       { taxonKey: [0], checklistKey: BACKBONE_CHECKLIST_KEY },
-    ])
+    ] satisfies Parameters<typeof occurrenceFilterViolation>[0][])
       expect(occurrenceFilterViolation(input), JSON.stringify(input)).toBeUndefined();
   });
 
@@ -1459,7 +1479,7 @@ describe('one value or several (#98)', () => {
         expect(
           occurrenceFilterViolation({ checklistKey: COL_XR_CHECKLIST_KEY, checklistTaxonKey }),
         ).toBe(
-          'checklistTaxonKey[1] was supplied blank. Omit the field to leave it unfiltered — a blank value is not a way to skip a filter.',
+          'checklistTaxonKey[1] was supplied blank. Omit the field or supply a nonblank value.',
         );
   });
 
@@ -1478,7 +1498,7 @@ describe('one value or several (#98)', () => {
         checklistKey: COL_XR_CHECKLIST_KEY,
       }),
     ).toContain('taxonKey 2435261 is a Backbone key');
-    for (const checklistKey of [undefined, BACKBONE_CHECKLIST_KEY])
+    for (const checklistKey of [undefined, BACKBONE_CHECKLIST_KEY] as const)
       expect(
         occurrenceFilterViolation({ checklistTaxonKey: ['3WSJV', '6QR9T'], checklistKey }),
       ).toContain('checklistTaxonKey "3WSJV" is a Catalogue of Life key');

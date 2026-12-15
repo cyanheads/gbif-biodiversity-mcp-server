@@ -8,14 +8,16 @@
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
-import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { gbifDatasetResource } from '@/mcp-server/resources/definitions/gbif-dataset.resource.js';
 import { gbifGetDataset } from '@/mcp-server/tools/definitions/gbif-get-dataset.tool.js';
+import { gbifGetOccurrence } from '@/mcp-server/tools/definitions/gbif-get-occurrence.tool.js';
 import { gbifGetSpecies } from '@/mcp-server/tools/definitions/gbif-get-species.tool.js';
 import { gbifSearchSpecies } from '@/mcp-server/tools/definitions/gbif-search-species.tool.js';
 import { GbifService, initGbifService } from '@/services/gbif/gbif-service.js';
 import type { OccurrenceFilters } from '@/services/gbif/types.js';
+import { firstText, runToolContract } from '../helpers/tool-contract.js';
 import { callWorker } from '../helpers/worker-request.js';
 
 const REPOSITORY_URL = 'https://github.com/cyanheads/gbif-biodiversity-mcp-server';
@@ -377,6 +379,116 @@ describe('GbifService upstream error payload', () => {
   });
 });
 
+describe('GbifService occurrence predicate routing', () => {
+  const taxonKey = Array.from({ length: 1000 }, (_, i) => 2435261 + i);
+  const keys = taxonKey.map(String);
+  const predicate = { type: 'in', key: 'TAXON_KEY', values: keys };
+  beforeEach(() => {
+    fetchMock = vi.fn(async () => Response.json({ count: 8, results: [] }, { status: 201 }));
+    vi.stubGlobal('fetch', fetchMock);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  function expectPost(body: unknown) {
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      'https://api.gbif.org/v1/occurrence/search/predicate',
+    );
+    const init = fetchMock.mock.calls[0]?.[1];
+    expect(init.method).toBe('POST');
+    expect(init.headers).toMatchObject({
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      'User-Agent': expect.stringContaining(TEST_VERSION),
+    });
+    expect(JSON.parse(init.body)).toEqual(body);
+  }
+
+  it('sends one page of the full union', async () => {
+    await makeService().searchOccurrences({ taxonKey, limit: 12, offset: 41 }, createMockContext());
+    expectPost({ predicate, limit: 12, offset: 41 });
+  });
+  it('maps the count alias without losing false', async () => {
+    expect(
+      await makeService().countOccurrences(
+        { taxonKey, isGeoreferenced: false },
+        createMockContext(),
+      ),
+    ).toBe(8);
+    expectPost({
+      limit: 0,
+      offset: 0,
+      predicate: {
+        type: 'and',
+        predicates: [predicate, { type: 'equals', key: 'HAS_COORDINATE', value: 'false' }],
+      },
+    });
+  });
+  it('selects the explicit taxonomy for keys, records and ranked buckets', async () => {
+    const checklistKey = '7ddf754f-d193-4cc9-b351-99906754a03b';
+    await makeService().getOccurrenceFacets(
+      {
+        checklistKey,
+        checklistTaxonKey: keys,
+        facet: 'SPECIES_KEY',
+        facetLimit: 21,
+        facetOffset: 7,
+      },
+      createMockContext(),
+    );
+    expectPost({
+      limit: 0,
+      offset: 0,
+      facets: ['SPECIES_KEY'],
+      facetLimit: 21,
+      facetOffset: 7,
+      parameters: { CHECKLIST_KEY: [checklistKey] },
+      predicate: {
+        type: 'and',
+        predicates: [
+          { ...predicate, checklistKey },
+          { type: 'equals', key: 'CHECKLIST_KEY', value: checklistKey },
+        ],
+      },
+    });
+  });
+  it.each([3700, 3701])('routes an encoded URL of length %i', async (length) => {
+    const prefix = 'https://api.gbif.org/v1/occurrence/search?institutionCode=';
+    const institutionCode = `é${'a'.repeat(length - prefix.length - 6)}`;
+    await makeService().searchOccurrences({ institutionCode }, createMockContext());
+    if (length === 3700)
+      expect(fetchMock.mock.calls[0]?.[0]).toBe(prefix + encodeURIComponent(institutionCode));
+    else
+      expectPost({
+        predicate: { type: 'equals', key: 'INSTITUTION_CODE', value: institutionCode },
+        offset: 0,
+      });
+  });
+  it.each([
+    { label: 'short GET', filters: { taxonKey: 1 }, statusText: 'VCL failed' },
+    { label: 'POST', filters: { taxonKey }, statusText: 'VCL failed' },
+    {
+      label: 'ordinary long GET outage',
+      filters: { taxonKey, scientificName: 'Panthera leo' },
+      statusText: 'Service Unavailable',
+    },
+  ])('retries $label through two 503s', async ({ filters, statusText }) => {
+    vi.useFakeTimers();
+    for (let i = 0; i < 2; i++)
+      fetchMock.mockResolvedValueOnce(new Response(statusText, { status: 503, statusText }));
+    const result = makeService().countOccurrences(filters, createMockContext());
+    await vi.advanceTimersByTimeAsync(30000);
+    await expect(result).resolves.toBe(8);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock.mock.calls.map(([, init]) => init.body)).toEqual(
+      Array(3).fill(fetchMock.mock.calls[0]?.[1].body),
+    );
+  });
+});
+
 describe('GbifService request deadline', () => {
   /** A fetch that only settles when its signal aborts, rejecting with the reason. */
   function hangingFetch() {
@@ -398,6 +510,33 @@ describe('GbifService request deadline', () => {
    * A bare `controller.abort()` produced a raw AbortError — no code, no data, and
    * a message ("The operation was aborted") naming neither GBIF nor the deadline.
    */
+  it('aborts predicate requests at the same deadline and on caller cancellation', async () => {
+    vi.useFakeTimers();
+    const fetch = hangingFetch();
+    vi.stubGlobal('fetch', fetch);
+    const filters = { taxonKey: Array.from({ length: 1000 }, (_, i) => 2435261 + i) };
+    const controller = new AbortController();
+    const first = makeService().countOccurrences(
+      filters,
+      createMockContext({ signal: controller.signal }),
+    );
+    controller.abort();
+    await expect(first).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const second = makeService()
+      .countOccurrences(filters, createMockContext())
+      .catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(await second).toMatchObject({
+      code: JsonRpcErrorCode.Timeout,
+      data: { timeoutMs: 1000 },
+    });
+    for (const [, init] of fetch.mock.calls) {
+      expect(init.signal?.aborted).toBe(true);
+      expect(init.method).toBe('POST');
+    }
+  });
+
   it('classifies its own deadline as a Timeout naming GBIF and the limit', async () => {
     vi.useFakeTimers();
     vi.stubGlobal('fetch', hangingFetch());
@@ -414,6 +553,43 @@ describe('GbifService request deadline', () => {
     expect((err as McpError).code).toBe(JsonRpcErrorCode.Timeout);
     expect((err as McpError).message).toContain('GBIF API request timed out after 10000ms');
     expect((err as McpError).data).toMatchObject({ timeoutMs: 10_000 });
+  });
+
+  it('bounds retries and backoff on the primary before fetching related occurrences', async () => {
+    vi.useFakeTimers();
+    const fetch = hangingFetch().mockResolvedValueOnce(
+      new Response(null, {
+        status: 429,
+        headers: { 'Retry-After': '30' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetch);
+    initGbifService(appConfig, storage, { baseUrl: 'https://api.gbif.org/v1', timeoutMs: 60_000 });
+    const pending = runToolContract(gbifGetOccurrence, { occurrenceKey: 7, includeRelated: true });
+    await vi.advanceTimersByTimeAsync(50_000);
+    expect(fetch.mock.calls[1]?.[1].signal?.aborted).toBe(true);
+    expect((await pending).structuredContent?.error?.code).toBe(JsonRpcErrorCode.Timeout);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the full record after one three-second related attempt', async () => {
+    vi.useFakeTimers();
+    const fetch = hangingFetch().mockResolvedValueOnce(Response.json({ key: 7 }));
+    vi.stubGlobal('fetch', fetch);
+    initGbifService(appConfig, storage, { baseUrl: 'https://api.gbif.org/v1', timeoutMs: 60_000 });
+    const pending = runToolContract(gbifGetOccurrence, { occurrenceKey: 7, includeRelated: true });
+    await vi.advanceTimersByTimeAsync(2999);
+    expect(fetch.mock.calls[1]?.[1].signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetch.mock.calls[1]?.[1].signal?.aborted).toBe(true);
+    const result = await pending;
+    expect(result.structuredContent).toMatchObject({
+      key: 7,
+      relatedOccurrencesNotice: expect.stringContaining('unavailable'),
+    });
+    expect(result.structuredContent).not.toHaveProperty('relatedOccurrences');
+    expect(firstText(result.content)).toContain('unavailable');
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
 
   /**
@@ -543,6 +719,195 @@ describe('GbifService request deadline', () => {
       ),
     ).rejects.toBe(reason);
     expect(aborted).toBe(true);
+  });
+});
+
+describe('GBIF related occurrences', () => {
+  const occurrenceKey = 4898035547;
+  const primary = { key: occurrenceKey, catalogNumber: '0099870MOR', isInCluster: true };
+  const detailUrl = 'https://api.gbif.org/v1/occurrence/4898035547';
+  beforeEach(() => {
+    initGbifService(appConfig, storage, { baseUrl: 'https://api.gbif.org/v1', timeoutMs: 60_000 });
+    fetchMock = vi.fn().mockResolvedValueOnce(Response.json(primary));
+    vi.stubGlobal('fetch', fetchMock);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each([{}, { includeRelated: false }, { includeRelated: 'false' }])(
+    'reads only ordinary detail for %j',
+    async (options) => {
+      const result = await runToolContract(gbifGetOccurrence, { occurrenceKey, ...options });
+      expect(result.structuredContent).toMatchObject(primary);
+      expect(result.structuredContent).not.toHaveProperty('relatedOccurrences');
+      expect(result.structuredContent).not.toHaveProperty('relatedOccurrencesNotice');
+      expect(firstText(result.content)).toContain('0099870MOR');
+      expect(firstText(result.content)).not.toMatch(/related occurrences/i);
+      expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([detailUrl]);
+    },
+  );
+
+  const lookup = () => runToolContract(gbifGetOccurrence, { occurrenceKey, includeRelated: true });
+  const edge = {
+    occurrence: { gbifId: '4101546316', key: 98 },
+    reasons: ['TYPIFICATION_RELATION'],
+  };
+
+  it('reads sibling reasons and decimal gbifId in source order after the primary record', async () => {
+    fetchMock.mockResolvedValueOnce(
+      Response.json({
+        relatedOccurrences: [
+          edge,
+          {
+            occurrence: { gbifId: '4152910306' },
+            reasons: ['WITHIN_2Km', 'SAME_DATE', 'WITHIN_2Km'],
+          },
+          { occurrence: { gbifId: '9007199254740991' }, reasons: [' *new* '] },
+        ],
+      }),
+    );
+    const result = await lookup();
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      detailUrl,
+      `${detailUrl}/experimental/related`,
+    ]);
+    expect(result.structuredContent).toMatchObject(primary);
+    expect(result.structuredContent?.relatedOccurrences).toEqual([
+      { key: 4101546316, reasons: ['TYPIFICATION_RELATION'] },
+      { key: 4152910306, reasons: ['WITHIN_2Km', 'SAME_DATE', 'WITHIN_2Km'] },
+      { key: Number.MAX_SAFE_INTEGER, reasons: [' *new* '] },
+    ]);
+    expect(result.structuredContent).not.toHaveProperty('relatedOccurrencesNotice');
+    expect(firstText(result.content)).toContain(
+      [
+        '  - 4101546316 — `TYPIFICATION_RELATION`',
+        '  - 4152910306 — `WITHIN_2Km`, `SAME_DATE`, `WITHIN_2Km`',
+        '  - 9007199254740991 — &#32;&#42;new&#42;&#32;',
+      ].join('\n'),
+    );
+  });
+
+  it('distinguishes no links from an unavailable lookup even without a cluster flag', async () => {
+    fetchMock
+      .mockReset()
+      .mockResolvedValueOnce(Response.json({ key: occurrenceKey }))
+      .mockResolvedValueOnce(Response.json({ relatedOccurrences: [] }));
+    const result = await lookup();
+    expect(result.structuredContent?.relatedOccurrences).toEqual([]);
+    expect(result.structuredContent).not.toHaveProperty('relatedOccurrencesNotice');
+    expect(firstText(result.content)).toContain('Related occurrences:** 0');
+  });
+
+  it.each([404, 200])(
+    'never asks for links when the primary is missing (HTTP %i)',
+    async (status) => {
+      fetchMock.mockReset().mockResolvedValueOnce(Response.json({}, { status }));
+      const result = await lookup();
+      expect(result.structuredContent?.error?.data).toMatchObject({
+        reason: 'not_found',
+        recovery: { hint: expect.stringContaining('gbif_search_occurrences') },
+      });
+      expect(firstText(result.content)).toContain('gbif_search_occurrences');
+      expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([detailUrl]);
+    },
+  );
+
+  it.each([408, 429, 500, 501, 503, 504, 599, 'network'])(
+    'discloses unavailable links on %s without retrying',
+    async (status) => {
+      if (typeof status === 'number')
+        fetchMock.mockResolvedValueOnce(new Response(null, { status }));
+      else fetchMock.mockRejectedValueOnce(new TypeError('fetch failed'));
+      const result = await lookup();
+      expect(result.structuredContent).toMatchObject(primary);
+      expect(result.structuredContent).not.toHaveProperty('relatedOccurrences');
+      expect(result.structuredContent?.relatedOccurrencesNotice).toMatch(/unavailable.*retry/);
+      expect(firstText(result.content)).toContain(
+        result.structuredContent?.relatedOccurrencesNotice,
+      );
+      expect(firstText(result.content)).toContain('0099870MOR');
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each([400, 401, 403, 404, 422])(
+    'propagates a rejected related lookup (HTTP %s)',
+    async (status) => {
+      fetchMock.mockResolvedValueOnce(new Response(null, { status }));
+      const result = await lookup();
+      expect(result.structuredContent?.error?.data).toMatchObject({ status });
+      expect(result.structuredContent?.error?.data).not.toMatchObject({ reason: 'not_found' });
+      const message = `GBIF returned occurrence 4898035547 but rejected the related occurrence lookup (HTTP ${status}).`;
+      const hint = 'Retry without includeRelated to retrieve the occurrence alone.';
+      expect(result.structuredContent?.error).toMatchObject({
+        message,
+        data: { recovery: { hint } },
+      });
+      expect(firstText(result.content)).toContain(message);
+      expect(firstText(result.content)).toContain(hint);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each([
+    {},
+    { relatedOccurrences: null },
+    { relatedOccurrences: {} },
+    ...[
+      null,
+      {},
+      { reasons: ['A'] },
+      { occurrence: { gbifId: '5' } },
+      ...[0, 1, '0', '-1', '', ' 1', '1\n', '1.1', '1e2', '0x2', '9007199254740992'].map(
+        (gbifId) => ({ ...edge, occurrence: { gbifId } }),
+      ),
+      ...[null, 'A', [], [''], ['A', ' \t'], [1]].map((reasons) => ({ ...edge, reasons })),
+    ].map((item) => ({ relatedOccurrences: [edge, item] })),
+  ])('fails the whole call on malformed related data %j', async (body) => {
+    fetchMock.mockResolvedValueOnce(Response.json(body));
+    const result = await lookup();
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent?.error?.code).toBe(JsonRpcErrorCode.SerializationError);
+    expect(firstText(result.content)).toContain('GBIF');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('propagates unexpected failures in the related request', async () => {
+    const error = new Error('programmer defect');
+    fetchMock.mockRejectedValueOnce(error);
+    await expect(
+      gbifGetOccurrence.handler(
+        gbifGetOccurrence.input.parse({ occurrenceKey, includeRelated: true }),
+        createMockContext({ errors: gbifGetOccurrence.errors }),
+      ),
+    ).rejects.toBe(error);
+  });
+
+  it.each(['', 'invalid json', '<html>malformed</html>'])(
+    'rejects a non-JSON 200 response %j',
+    async (body) => {
+      fetchMock.mockResolvedValueOnce(new Response(body));
+      const result = await lookup();
+      expect(result.structuredContent?.error?.code).toBe(JsonRpcErrorCode.SerializationError);
+      expect(firstText(result.content)).toContain('GBIF');
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('aborts a pending related request with the caller’s reason', async () => {
+    const controller = new AbortController();
+    const reason = new Error('caller cancelled');
+    fetchMock.mockImplementationOnce(async (_url: string, init: RequestInit) => {
+      controller.abort(reason);
+      init.signal?.throwIfAborted();
+      return Response.json({ relatedOccurrences: [] });
+    });
+    await expect(
+      gbifGetOccurrence.handler(
+        gbifGetOccurrence.input.parse({ occurrenceKey, includeRelated: true }),
+        createMockContext({ signal: controller.signal, errors: gbifGetOccurrence.errors }),
+      ),
+    ).rejects.toBe(reason);
+    expect(fetchMock.mock.calls[1]?.[1].signal.aborted).toBe(true);
   });
 });
 
@@ -969,6 +1334,18 @@ describe('GbifService.countOccurrences endpoint', () => {
     const url = sentUrl();
     expect(url.searchParams.get('occurrenceStatus')).toBe('PRESENT');
     expect(url.searchParams.get('iucnRedListCategory')).toBe('VU');
+  });
+
+  it('keeps the full scientific-name union on GET even when the URL is long', async () => {
+    const taxonKey = Array.from({ length: 250 }, (_, i) => 2435261 + i);
+    await service().countOccurrences(
+      { taxonKey, scientificName: 'Panthera leo' },
+      createMockContext(),
+    );
+    const url = sentUrl();
+    expect(url.href.length).toBeGreaterThan(3700);
+    expect(url.searchParams.getAll('taxonKey')).toEqual(taxonKey.map(String));
+    expect(url.searchParams.get('scientificName')).toBe('Panthera leo');
   });
 
   it('reports zero when the search response carries no count', async () => {

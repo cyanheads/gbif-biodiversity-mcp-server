@@ -13,7 +13,7 @@ export const gbifSpeciesResource = resource('gbif://species/{taxonKey}', {
   name: 'gbif-species',
   title: 'GBIF Species Record',
   description:
-    'Taxon usage record from the GBIF backbone or any other checklist — classification, authorship, synonymy status, vernacular name, the source checklist (datasetKey), and the mapped backbone key (nubKey) the occurrence tools take; key and acceptedKey are taxon usage keys of that checklist. Stable URI for caching and injection as context.',
+    'Taxon usage record from the GBIF backbone or any other checklist — classification, authorship, synonymy status, vernacular name, the source checklist (datasetKey), and the mapped backbone key (nubKey). A deleted timestamp marks a historical usage. Resolve its name with gbif_match_species before counting occurrences. The fields key and acceptedKey are taxon usage keys of that checklist. Stable URI for caching and injection as context.',
   mimeType: 'application/json',
   params: z.object({
     taxonKey: z
@@ -35,7 +35,13 @@ export const gbifSpeciesResource = resource('gbif://species/{taxonKey}', {
       .number()
       .optional()
       .describe(
-        'Mapped backbone taxon key for occurrence queries, when GBIF supplies it. Otherwise resolve the name with gbif_match_species.',
+        'Mapped backbone taxon key for occurrence queries, when GBIF supplies it. Otherwise resolve the name with gbif_match_species. For a deleted usage, resolve the name again even if nubKey is present.',
+      ),
+    deleted: z
+      .string()
+      .optional()
+      .describe(
+        'GBIF deletion timestamp. The usage is historical even when its taxonomic status is ACCEPTED.',
       ),
     scientificName: z.string().optional().describe('Full scientific name with authorship.'),
     canonicalName: z.string().optional().describe('Scientific name without authorship.'),
@@ -52,7 +58,9 @@ export const gbifSpeciesResource = resource('gbif://species/{taxonKey}', {
     numDescendants: z
       .number()
       .optional()
-      .describe('Count of descendant taxa under this taxon in its source checklist.'),
+      .describe(
+        'Count of descendant taxa under this taxon in its source checklist. A deleted usage can retain a historical count.',
+      ),
     extinct: z.boolean().optional().describe('True when explicitly flagged as extinct.'),
     acceptedKey: z
       .number()
@@ -122,6 +130,7 @@ export const gbifSpeciesResource = resource('gbif://species/{taxonKey}', {
 
     return {
       key: raw.key,
+      deleted: raw.deleted ?? undefined,
       // As GBIF sends them: an unmapped usage has no nubKey, and none is inferred from key.
       datasetKey: raw.datasetKey,
       nubKey: raw.nubKey,

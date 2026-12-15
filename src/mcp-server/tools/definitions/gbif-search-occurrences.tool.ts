@@ -6,26 +6,33 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getGbifService } from '@/services/gbif/gbif-service.js';
-import { IUCN_RED_LIST_CATEGORY_VALUES, OCCURRENCE_STATUS_VALUES } from '@/services/gbif/types.js';
+import { COL_XR_CHECKLIST_KEY, OCCURRENCE_STATUS_VALUES } from '@/services/gbif/types.js';
 import { COUNTRY_FILTER_FORMS, countryValue, normalizeCountryFilters } from '../country-filters.js';
+import {
+  checklistTaxon,
+  checklistTaxonSchema,
+  formatChecklistTaxon,
+  mediaLinks,
+  mediaReferenceSchema,
+} from '../occurrence-projections.js';
 import { clampReadLimit, readLimitSchema } from '../read-limits.js';
 import {
   basisOfRecordFilter,
   countryFilter,
   escapeMarkdownText,
   exactCoordinateMatchNotice,
-  IUCN_CATEGORY_FILTER_DESCRIPTION,
   IUCN_CATEGORY_NOTICE,
-  linkOrEscapedText,
   occurrenceFilters,
   occurrenceFilterViolation,
   occurrenceNoMatchNotices,
   occurrenceScope,
   occurrenceScopeSchema,
   occurrenceStatusNotice,
+  omitEmptyFilters,
   overPaginationCapNotice,
   PAGINATION_CAP,
   sharedOccurrenceFilterFields,
+  TAXON_KEY_LIMIT,
   taxonKeyFilter,
 } from '../utils.js';
 
@@ -48,41 +55,41 @@ function buildNotice(args: {
 export const gbifSearchOccurrences = tool('gbif_search_occurrences', {
   title: 'Search Occurrences',
   description:
-    "Search GBIF occurrence records with Darwin Core filters. Use taxonKey from gbif_match_species for reliable results — a key names exactly one taxon, where a scientificName shared across kingdoms matches nothing; a Catalogue of Life key goes in checklistTaxonKey with checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b. Accepts country (where the record was observed), publishingCountry (the publishing organization's country — a different question), stateProvince, gadmGid (a GADM administrative-area code GBIF derives from coordinates), bounding box (decimalLatitude/decimalLongitude ranges), WKT polygon geometry, geoDistance (a radius around a point), elevation and depth ranges, year range, month or month range, eventDate (a date or date range), basis of record, coordinate filter, hasGeospatialIssue, dataset key, publishingOrg (the publishing organization), catalogNumber, institutionCode, recordedBy (collector), mediaType, typeStatus, establishmentMeans, and license. country, basisOfRecord, taxonKey, and checklistTaxonKey each take one value or an array: values within one filter are OR-ed, and different filters still intersect, except that GBIF unions a taxon key with scientificName. Rows carry no media unless includeMedia is set. Returns sightings only by default — GBIF also indexes absence records (surveys that looked and found nothing), and occurrenceStatus controls whether they are included. Pagination is capped at offset+limit=100,001 and GBIF offers no cursor or scroll, so a larger result set is covered only by partitioning it — facet it by DATASET_KEY with gbif_occurrence_facets and search each datasetKey separately. BASIS_OF_RECORD and PUBLISHING_COUNTRY are gap-free second cuts for a dataset bucket still over the cap; YEAR, MONTH, STATE_PROVINCE, and SPECIES_KEY lose records lacking that dimension. Repeat every biological filter on the facet call and each partition search, including the same occurrenceStatus, and compare sub-split sums against the bucket total. Bulk retrieval is outside this server: use the asynchronous GBIF Download API with a GBIF.org account or the monthly GBIF Parquet snapshot on AWS Open Data.",
+    "Search GBIF occurrence records with Darwin Core filters. Use taxonKey from gbif_match_species for reliable results — a key names exactly one taxon, where a scientificName shared across kingdoms matches nothing; a Catalogue of Life key goes in checklistTaxonKey with checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b. Accepts country (where the record was observed), publishingCountry (the publishing organization's country — a different question), stateProvince, gadmGid (a GADM administrative-area code GBIF derives from coordinates), bounding box (decimalLatitude/decimalLongitude ranges), WKT polygon geometry, geoDistance (a radius around a point), elevation and depth ranges, year range, month or month range, eventDate (a date or date range), basis of record, coordinate filter, hasGeospatialIssue, dataset key, publishingOrg (the publishing organization), catalogNumber, institutionCode, recordedBy (collector), mediaType, typeStatus, establishmentMeans, and license. country, basisOfRecord, taxonKey, checklistTaxonKey, mediaType, typeStatus, establishmentMeans, license, and iucnRedListCategory each take one value or an array: values within one filter are OR-ed, and different filters still intersect, except that GBIF unions a taxon key with scientificName. Rows retain Backbone fields and add checklistTaxon when the Catalogue of Life is selected and the record has that classification. Set includeMedia for media links. Returns sightings only by default — GBIF also indexes absence records (surveys that looked and found nothing), and occurrenceStatus controls whether they are included. Pagination is capped at offset+limit=100,001 and GBIF offers no cursor or scroll, so a larger result set is covered only by partitioning it — facet it by DATASET_KEY with gbif_occurrence_facets and search each datasetKey separately. BASIS_OF_RECORD and PUBLISHING_COUNTRY are gap-free second cuts for a dataset bucket still over the cap; YEAR, MONTH, STATE_PROVINCE, and SPECIES_KEY lose records lacking that dimension. Repeat every biological filter on the facet call and each partition search, including the same occurrenceStatus, and compare sub-split sums against the bucket total. Bulk retrieval is outside this server: use the asynchronous GBIF Download API with a GBIF.org account or the monthly GBIF Parquet snapshot on AWS Open Data.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     taxonKey: taxonKeyFilter()
       .optional()
       .describe(
-        'GBIF backbone taxon key from gbif_match_species, or an array of up to 100 keys to return records of any of them. Preferred over scientificName — a key names exactly one taxon, where a name can be shared across kingdoms. Matches the given taxon and all descendant taxa (subspecies, varieties, etc.). Rejected under checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b — pass a Catalogue of Life key as checklistTaxonKey there.',
+        `GBIF backbone taxon key from gbif_match_species, or an array of up to ${TAXON_KEY_LIMIT} keys to return records of any of them. Preferred over scientificName — a key names exactly one taxon, where a name can be shared across kingdoms. Matches the given taxon and all descendant taxa (subspecies, varieties, etc.). Rejected under checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b — pass a Catalogue of Life key as checklistTaxonKey there.`,
       ),
     scientificName: z
       .string()
       .optional()
       .describe(
-        'Scientific name filter, which GBIF resolves to its accepted taxon, so a synonym returns the records of that taxon. Less precise than taxonKey: a name shared across kingdoms, such as Oenanthe (a bird genus and a plant genus), matches nothing, so use taxonKey from gbif_match_species with kingdom set for one. Supplying both does not narrow the search: GBIF combines the two taxon filters with OR, so the result is the union of the two, not their intersection — yet a name GBIF cannot resolve (one shared across kingdoms, or one it does not know) empties the combined search, the taxonKey records included. Omit the field to search every name — a blank or whitespace-only value is rejected rather than dropped, because GBIF answers one with the unfiltered result set.',
+        'Scientific name filter, which GBIF resolves to its accepted taxon, so a synonym returns the records of that taxon. Less precise than taxonKey: a name shared across kingdoms, such as Oenanthe (a bird genus and a plant genus), matches nothing, so use taxonKey from gbif_match_species with kingdom set for one. Supplying both does not narrow the search: GBIF combines the two taxon filters with OR, so the result is the union of the two, not their intersection — yet a name GBIF cannot resolve (one shared across kingdoms, or one it does not know) empties the combined search, the taxonKey records included. An empty string leaves this filter unset. Whitespace alone is invalid.',
       ),
     country: countryFilter()
       .optional()
       .describe(
-        `Where the occurrence was recorded. Use publishingCountry to filter by the publisher's country. Pass one country or an array to match any member. Use a value from a COUNTRY facet on gbif_occurrence_facets. ${COUNTRY_FILTER_FORMS}`,
+        `Where the occurrence was recorded. Use publishingCountry to filter by the publisher's country. Pass one country or a nonempty array of nonblank countries to match any member. Use a value from a COUNTRY facet on gbif_occurrence_facets. ${COUNTRY_FILTER_FORMS} An empty string leaves this filter unset. Whitespace alone is invalid.`,
       ),
     publishingCountry: countryValue
       .optional()
       .describe(
-        `Country of the organization that published the record. Use country for where the occurrence was observed. Use a value from a PUBLISHING_COUNTRY facet on gbif_occurrence_facets. ${COUNTRY_FILTER_FORMS}`,
+        `Country of the organization that published the record. Use country for where the occurrence was observed. Use a value from a PUBLISHING_COUNTRY facet on gbif_occurrence_facets. ${COUNTRY_FILTER_FORMS} An empty string leaves this filter unset. Whitespace alone is invalid.`,
       ),
     stateProvince: z
       .string()
       .optional()
       .describe(
-        'State, province, or first-level administrative division, matched as a verbatim string — exact and case-sensitive. GBIF stores what each dataset recorded without normalizing it, so there is no vocabulary to guess from: "England", "England - Greater London", and "Greater London" are three distinct values, and "england" is none of them. Take one from a STATE_PROVINCE facet on gbif_occurrence_facets scoped the same way and pass it back unchanged — an unmatched value returns zero records rather than an error. Omit the field to search every state or province — a blank or whitespace-only value is rejected rather than dropped, because GBIF answers one with the unfiltered result set. Records carrying no stateProvince match no value, so this cannot partition a scope.',
+        'State, province, or first-level administrative division, matched as a verbatim string — exact and case-sensitive. GBIF stores what each dataset recorded without normalizing it, so there is no vocabulary to guess from: "England", "England - Greater London", and "Greater London" are three distinct values, and "england" is none of them. Take one from a STATE_PROVINCE facet on gbif_occurrence_facets scoped the same way and pass it back unchanged — an unmatched value returns zero records rather than an error. Records without stateProvince match no value, so this filter cannot partition the full scope. An empty string leaves this filter unset. Whitespace alone is invalid.',
       ),
     geometry: z
       .string()
       .optional()
       .describe(
-        'WKT polygon for geographic filtering (e.g., POLYGON((8 47, 9 47, 9 48, 8 48, 8 47))). Coordinates are longitude latitude. All supplied spatial filters intersect: decimalLatitude and decimalLongitude remain active and restrict results to the overlap. Omit the field to search everywhere — a blank or whitespace-only value is rejected rather than dropped, because GBIF answers one with the unfiltered result set.',
+        'WKT polygon for geographic filtering (e.g., POLYGON((8 47, 9 47, 9 48, 8 48, 8 47))). Coordinates are longitude latitude. All supplied spatial filters intersect: decimalLatitude and decimalLongitude remain active and restrict results to the overlap. An empty string leaves this filter unset. Whitespace alone is invalid.',
       ),
     basisOfRecord: basisOfRecordFilter()
       .optional()
@@ -95,19 +102,11 @@ export const gbifSearchOccurrences = tool('gbif_search_occurrences', {
       .describe(
         'When true, return only georeferenced records (those with coordinates). When false, return ONLY records without coordinates. Omit the parameter entirely to include all records regardless of coordinate presence.',
       ),
-    isInCluster: z
-      .boolean()
-      .optional()
-      .describe(
-        'Filter to records flagged as likely duplicates (true) or exclude them (false). Omit to include all. ' +
-          'Note: GBIF does not expose a cluster identifier — only the membership flag. To de-duplicate, set ' +
-          'isInCluster: false to exclude all clustered records.',
-      ),
     datasetKey: z
       .string()
       .optional()
       .describe(
-        'Restrict results to a single dataset by its GBIF dataset UUID (8-4-4-4-12 hex). Obtain one from gbif_search_datasets, gbif_get_dataset, a DATASET_KEY facet (gbif_occurrence_facets), or the datasetKey field on an occurrence record. Omit the field to search every dataset — an empty string is rejected rather than read as no filter, because GBIF answers a blank datasetKey with the unfiltered result set.',
+        'Restrict results to a single dataset by its GBIF dataset UUID (8-4-4-4-12 hex). Obtain one from gbif_search_datasets, gbif_get_dataset, a DATASET_KEY facet (gbif_occurrence_facets), or the datasetKey field on an occurrence record. An empty string leaves this filter unset. Whitespace alone is invalid.',
       ),
     occurrenceStatus: z
       .enum(OCCURRENCE_STATUS_VALUES)
@@ -115,16 +114,12 @@ export const gbifSearchOccurrences = tool('gbif_search_occurrences', {
       .describe(
         "Presence/absence filter. Defaults to PRESENT: an ABSENT record documents a survey that looked for the taxon and did not find it, so including one would read as a sighting of the opposite. Use ANY for both (GBIF's own default), or ABSENT for non-observations alone. DETECTED and NOT_DETECTED, the spelling records and OCCURRENCE_STATUS facet buckets carry, select the same records as PRESENT and ABSENT and are sent as given.",
       ),
-    iucnRedListCategory: z
-      .enum(IUCN_RED_LIST_CATEGORY_VALUES)
-      .optional()
-      .describe(IUCN_CATEGORY_FILTER_DESCRIPTION),
     ...sharedOccurrenceFilterFields(),
     includeMedia: z
       .boolean()
       .default(false)
       .describe(
-        "Add each record's media items to its row as media — type, identifier URL, license, and rightsHolder for each, in the record's own order. Every item on a matched record is returned, whatever mediaType selected: that filter picks records carrying the type, not items. Off by default because each item adds to both response surfaces; gbif_get_occurrence returns one record's media with title and format.",
+        "Add each record's media items to its row as media — type, file URL (identifier), media reference (references), license, and rightsHolder for each, in the record's own order. Every item on a matched record is returned, whatever mediaType selected: that filter picks records carrying the type, not items. Off by default because each item adds to both response surfaces; gbif_get_occurrence returns one record's media with title and format.",
       ),
     limit: readLimitSchema(z.number().int().min(1), 300)
       .default(20)
@@ -153,17 +148,25 @@ export const gbifSearchOccurrences = tool('gbif_search_occurrences', {
               .describe(
                 'Backbone taxon key — also when checklistKey scoped the search by a Catalogue of Life key.',
               ),
+            checklistTaxon: checklistTaxonSchema
+              .optional()
+              .describe(
+                'Catalogue of Life interpretation when checklistKey selects it and GBIF supplies it for the record. Top-level taxon fields remain Backbone values.',
+              ),
             scientificName: z
               .string()
               .optional()
-              .describe('Scientific name from occurrence record.'),
-            canonicalName: z.string().optional().describe('Canonical name without authorship.'),
-            rank: z.string().optional().describe('Taxonomic rank of the identified taxon.'),
+              .describe('Backbone scientific name on this record.'),
+            canonicalName: z
+              .string()
+              .optional()
+              .describe('Backbone canonical name without authorship.'),
+            rank: z.string().optional().describe('Backbone rank of the identified taxon.'),
             taxonomicStatus: z
               .string()
               .optional()
               .describe(
-                'Status of the identification carried on this record — ACCEPTED, PROVISIONALLY_ACCEPTED, SYNONYM, DOUBTFUL, and so on. Says whether the occurrence was filed under an accepted name or a synonym. May be absent.',
+                'Backbone status of the identification carried on this record — ACCEPTED, PROVISIONALLY_ACCEPTED, SYNONYM, DOUBTFUL, and so on. Says whether the occurrence was filed under an accepted name or a synonym. May be absent.',
               ),
             acceptedTaxonKey: z
               .number()
@@ -175,7 +178,7 @@ export const gbifSearchOccurrences = tool('gbif_search_occurrences', {
               .string()
               .optional()
               .describe(
-                'Scientific name of the accepted taxon as GBIF writes it, with authorship where GBIF has one (e.g. "Quercus castanea Née") — the accepted counterpart of scientificName. May be absent.',
+                'Scientific name of the accepted Backbone taxon, with authorship where GBIF has one (e.g. "Quercus castanea Née") — the accepted counterpart of scientificName. May be absent.',
               ),
             decimalLatitude: z
               .number()
@@ -310,6 +313,7 @@ export const gbifSearchOccurrences = tool('gbif_search_occurrences', {
                       .string()
                       .optional()
                       .describe('URL of the media file. May be absent.'),
+                    references: mediaReferenceSchema,
                     license: z
                       .string()
                       .optional()
@@ -368,15 +372,15 @@ export const gbifSearchOccurrences = tool('gbif_search_occurrences', {
     {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.InvalidParams,
-      when: 'A filter value is unusable — a string filter or a member of the country or checklistTaxonKey array supplied blank or whitespace-only, a bare "*" as decimalLatitude, decimalLongitude, coordinateUncertaintyInMeters, elevation, depth, year, month, or eventDate, a coordinateUncertaintyInMeters, year, month, elevation, or depth with whitespace between a "*" end and the comma, a geoDistance that is not latitude,longitude,distance with the distance in a lowercase km or m unit, a datasetKey or publishingOrg that is not an 8-4-4-4-12 hex UUID, a gadmGid holding a character other than an uppercase letter, digit, dot, or underscore, a checklistTaxonKey key holding a character other than an uppercase letter or digit, a taxonKey under checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b or a checklistTaxonKey without it, a typeStatus or establishmentMeans naming no concept in its GBIF vocabulary, a country or publishingCountry value outside the GBIF vocabulary, or a WKT geometry or range GBIF rejects.',
+      when: 'A filter value is unusable — a whitespace-only string filter, a blank country, typeStatus, establishmentMeans, or checklistTaxonKey array member, a bare "*" as decimalLatitude, decimalLongitude, coordinateUncertaintyInMeters, elevation, depth, year, month, or eventDate, a coordinateUncertaintyInMeters, year, month, elevation, or depth with whitespace between a "*" end and the comma, a geoDistance that is not latitude,longitude,distance with the distance in a lowercase km or m unit, a datasetKey or publishingOrg that is not an 8-4-4-4-12 hex UUID, a gadmGid holding a character other than an uppercase letter, digit, dot, or underscore, a checklistTaxonKey key holding a character other than an uppercase letter or digit, a taxonKey under checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b or a checklistTaxonKey without it, a typeStatus or establishmentMeans value naming no concept in its GBIF vocabulary, a country or publishingCountry value outside the GBIF vocabulary, or a WKT geometry or range GBIF rejects.',
       recovery:
-        'The message names the rejected value. A blank filter is not a way to skip one — omit the field instead. Otherwise correct that one filter: geometry is a closed WKT ring in longitude latitude order, geoDistance is latitude,longitude,distance with the distance ending in km or m ("38.17,-3.95,25km"), ranges are "min,max", where "*" may stand for an open end, written with no whitespace between the "*" and the comma ("*,1990"), but never for the whole value, datasetKey is a UUID from gbif_search_datasets, publishingOrg is an organization UUID from gbif_search_publishers, gadmGid is an uppercase GADM GID such as ESP.1_1 taken from a GADM_LEVEL_0_GID through GADM_LEVEL_3_GID facet or the gadm field of gbif_get_occurrence, taxonKey takes a Backbone key and checklistTaxonKey a Catalogue of Life key such as 3WSJV from gbif_match_species, the second only with checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b and the first only without it, typeStatus and establishmentMeans take a concept the message lists, and country and publishingCountry take a GBIF code, exact title, or enum name, ignoring case. Take a canonical code from a COUNTRY or PUBLISHING_COUNTRY facet on gbif_occurrence_facets.',
+        'The message names the rejected value. To skip a text filter, omit it or send an empty string. Otherwise correct that one filter: geometry is a closed WKT ring in longitude latitude order, geoDistance is latitude,longitude,distance with the distance ending in km or m ("38.17,-3.95,25km"), ranges are "min,max", where "*" may stand for an open end, written with no whitespace between the "*" and the comma ("*,1990"), but never for the whole value, datasetKey is a UUID from gbif_search_datasets, publishingOrg is an organization UUID from gbif_search_publishers, gadmGid is an uppercase GADM GID such as ESP.1_1 taken from a GADM_LEVEL_0_GID through GADM_LEVEL_3_GID facet or the gadm field of gbif_get_occurrence, taxonKey takes a Backbone key and checklistTaxonKey a Catalogue of Life key such as 3WSJV from gbif_match_species, the second only with checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b and the first only without it, each typeStatus and establishmentMeans value must be a concept the message lists, and country and publishingCountry take a GBIF code, exact title, or enum name, ignoring case. Take a canonical code from a COUNTRY or PUBLISHING_COUNTRY facet on gbif_occurrence_facets.',
     },
   ],
 
   async handler(input, ctx) {
     const clamp = clampReadLimit(input.limit, 300, 'gbif_search_occurrences', 'limit', ctx);
-    input = { ...input, limit: clamp.applied };
+    input = { ...omitEmptyFilters(input), limit: clamp.applied };
     ctx.log.info('Searching occurrences', {
       taxonKey: input.taxonKey,
       country: input.country,
@@ -408,6 +412,7 @@ export const gbifSearchOccurrences = tool('gbif_search_occurrences', {
     const occurrences = (raw.results ?? []).map((r) => ({
       key: r.key,
       taxonKey: r.taxonKey,
+      checklistTaxon: input.checklistKey === COL_XR_CHECKLIST_KEY ? checklistTaxon(r) : undefined,
       scientificName: r.scientificName,
       canonicalName: r.canonicalName,
       rank: r.taxonRank,
@@ -450,6 +455,7 @@ export const gbifSearchOccurrences = tool('gbif_search_occurrences', {
           ? r.media.map((m) => ({
               type: m.type,
               identifier: m.identifier,
+              references: m.references ?? undefined,
               license: m.license,
               rightsHolder: m.rightsHolder,
             }))
@@ -503,6 +509,7 @@ export const gbifSearchOccurrences = tool('gbif_search_occurrences', {
         lines.push(`**Accepted taxon key:** ${occ.acceptedTaxonKey}`);
       if (occ.rank) lines.push(`**Rank:** ${occ.rank}`);
       if (occ.taxonomicStatus) lines.push(`**Taxonomic status:** ${occ.taxonomicStatus}`);
+      if (occ.checklistTaxon) lines.push(formatChecklistTaxon(occ.checklistTaxon));
       if (occ.basisOfRecord) lines.push(`**Basis of record:** ${occ.basisOfRecord}`);
       if (occ.typeStatus) lines.push(`**Type status:** ${escapeMarkdownText(occ.typeStatus)}`);
       /**
@@ -570,7 +577,7 @@ export const gbifSearchOccurrences = tool('gbif_search_occurrences', {
           const rights = m.rightsHolder
             ? ` (rights holder: ${escapeMarkdownText(m.rightsHolder)})`
             : '';
-          const link = m.identifier ? `: ${linkOrEscapedText(m.identifier)}` : '';
+          const link = mediaLinks(m);
           lines.push(`  - ${m.type ?? 'Media'}${license}${rights}${link}`);
         }
       }

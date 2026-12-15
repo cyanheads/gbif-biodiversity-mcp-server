@@ -6,11 +6,12 @@
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
-import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { gbifCountOccurrences } from '@/mcp-server/tools/definitions/gbif-count-occurrences.tool.js';
 import { gbifOccurrenceFacets } from '@/mcp-server/tools/definitions/gbif-occurrence-facets.tool.js';
 import { gbifSearchOccurrences } from '@/mcp-server/tools/definitions/gbif-search-occurrences.tool.js';
+import { firstText, required, runToolContract } from '../helpers/tool-contract.js';
 
 vi.mock('@/services/gbif/gbif-service.js', () => ({
   getGbifService: vi.fn(),
@@ -79,7 +80,7 @@ describe('gbifOccurrenceFacets', () => {
       ],
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifOccurrenceFacets.errors });
     const input = gbifOccurrenceFacets.input.parse({ facet: 'COUNTRY', taxonKey: 5231190 });
     const result = await gbifOccurrenceFacets.handler(input, ctx);
 
@@ -104,7 +105,7 @@ describe('gbifOccurrenceFacets', () => {
   it('enriches with notice when no facet data returned', async () => {
     mockGetOccurrenceFacets.mockResolvedValue({ count: 0, facets: [] });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifOccurrenceFacets.errors });
     const input = gbifOccurrenceFacets.input.parse({ facet: 'YEAR' });
     const result = await gbifOccurrenceFacets.handler(input, ctx);
 
@@ -182,12 +183,12 @@ describe('gbifOccurrenceFacets', () => {
       ],
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifOccurrenceFacets.errors });
     const input = gbifOccurrenceFacets.input.parse({ facet: 'COUNTRY' });
     const result = await gbifOccurrenceFacets.handler(input, ctx);
 
     expect(result.counts).toHaveLength(1);
-    expect(result.counts[0].name).toBe('SE');
+    expect(required(result.counts[0]).name).toBe('SE');
   });
 
   it('returns empty counts when facet field not present in response', async () => {
@@ -196,7 +197,7 @@ describe('gbifOccurrenceFacets', () => {
       facets: [{ field: 'YEAR', counts: [{ name: '2024', count: 50 }] }],
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifOccurrenceFacets.errors });
     // Ask for COUNTRY but response only has YEAR
     const input = gbifOccurrenceFacets.input.parse({ facet: 'COUNTRY' });
     const result = await gbifOccurrenceFacets.handler(input, ctx);
@@ -215,12 +216,12 @@ describe('gbifOccurrenceFacets', () => {
       ],
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifOccurrenceFacets.errors });
     const input = gbifOccurrenceFacets.input.parse({ facet: 'YEAR' });
     const result = await gbifOccurrenceFacets.handler(input, ctx);
 
-    expect(result.counts[0].name).toBe('');
-    expect(result.counts[0].count).toBe(0);
+    expect(required(result.counts[0]).name).toBe('');
+    expect(required(result.counts[0]).count).toBe(0);
   });
 
   it('formats output with facet name and counts', () => {
@@ -233,7 +234,7 @@ describe('gbifOccurrenceFacets', () => {
       ],
     };
     const blocks = gbifOccurrenceFacets.format!(output);
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     expect(text).toContain('COUNTRY');
     expect(text).toContain('5000000');
     expect(text).toContain('GB');
@@ -243,7 +244,7 @@ describe('gbifOccurrenceFacets', () => {
 
   it('formats empty counts without error', () => {
     const blocks = gbifOccurrenceFacets.format!({ facet: 'YEAR', totalOccurrences: 0, counts: [] });
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     expect(text).toContain('YEAR');
     expect(text).toContain('0');
     // #39: "Top 0 values" read as a defect rather than an empty result.
@@ -266,7 +267,7 @@ describe('gbifOccurrenceFacets', () => {
         { name: 'BJ', count: 682 },
       ],
     });
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
 
     expect(text).not.toMatch(/Top 3 values/i);
     expect(text).toMatch(/facetOffset/i);
@@ -284,7 +285,7 @@ describe('gbifOccurrenceFacets', () => {
       ],
     };
     const blocks = gbifOccurrenceFacets.format!(output);
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     // 117329 / 1609491 ≈ 7.3%, not 100%
     expect(text).not.toContain('100%');
     expect(text).toContain('% of total');
@@ -378,7 +379,7 @@ describe('gbifOccurrenceFacets', () => {
       facets: [{ field: 'COUNTRY', counts: [{ name: 'GB', count: 815887 }] }],
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifOccurrenceFacets.errors });
     const input = gbifOccurrenceFacets.input.parse({
       facet: 'COUNTRY',
       taxonKey: 9705453,
@@ -395,7 +396,7 @@ describe('gbifOccurrenceFacets', () => {
   it('omits datasetKey when not provided', async () => {
     mockGetOccurrenceFacets.mockResolvedValue({ count: 0, facets: [] });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifOccurrenceFacets.errors });
     const input = gbifOccurrenceFacets.input.parse({ facet: 'COUNTRY' });
     await gbifOccurrenceFacets.handler(input, ctx);
 
@@ -405,28 +406,15 @@ describe('gbifOccurrenceFacets', () => {
     );
   });
 
-  /**
-   * #53 — the guard used to fire on a non-blank value, so an empty string cleared it
-   * and the forward alike and the buckets partitioned everything. Measured on the
-   * built server: `taxonKey=212` faceted by COUNTRY with `datasetKey: ""` totals
-   * 2,351,689,943, identical to the same call with no datasetKey. Aggregates hide the
-   * substitution better than a record list does — nothing in the buckets says which
-   * scope they cover.
-   */
-  it('rejects an empty datasetKey instead of aggregating every dataset', async () => {
-    const ctx = createMockContext({ errors: gbifOccurrenceFacets.errors });
-    const input = gbifOccurrenceFacets.input.parse({
+  it('omits an empty datasetKey from the aggregation and scope', async () => {
+    mockGetOccurrenceFacets.mockResolvedValue({ count: 0, facets: [] });
+    const result = await runToolContract(gbifOccurrenceFacets, {
       facet: 'COUNTRY',
       taxonKey: 212,
       datasetKey: '',
     });
-    expect(input.datasetKey).toBe('');
-
-    const err = await gbifOccurrenceFacets.handler(input, ctx).catch((e: unknown) => e);
-
-    expect(err).toMatchObject({ data: { reason: 'invalid_filter' } });
-    expect((err as Error).message).toContain('datasetKey');
-    expect(mockGetOccurrenceFacets).not.toHaveBeenCalled();
+    expect(result.structuredContent?.scope).toEqual({ taxonKey: 212, occurrenceStatus: 'PRESENT' });
+    expect(required(mockGetOccurrenceFacets.mock.calls[0])[0]).not.toHaveProperty('datasetKey');
   });
 
   /**
@@ -444,7 +432,7 @@ describe('gbifOccurrenceFacets', () => {
       ],
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifOccurrenceFacets.errors });
     const input = gbifOccurrenceFacets.input.parse({
       facet: 'BASIS_OF_RECORD',
       taxonKey: 212,
@@ -467,7 +455,7 @@ describe('gbifOccurrenceFacets', () => {
   it('omits publishingCountry and stateProvince when not provided', async () => {
     mockGetOccurrenceFacets.mockResolvedValue({ count: 0, facets: [] });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifOccurrenceFacets.errors });
     await gbifOccurrenceFacets.handler(gbifOccurrenceFacets.input.parse({ facet: 'COUNTRY' }), ctx);
 
     expect(mockGetOccurrenceFacets).toHaveBeenCalledWith(
@@ -480,16 +468,7 @@ describe('gbifOccurrenceFacets', () => {
     );
   });
 
-  /**
-   * #54 — the forward tested `?.trim()`, so a blank stateProvince was dropped and the
-   * buckets partitioned the whole surrounding scope. Measured on the built server:
-   * `taxonKey=212` + `country=GB` + `occurrenceStatus=PRESENT` faceted by COUNTRY
-   * totals 47,672,439 under `stateProvince: "England"` and 60,290,950 under `""` or a
-   * whitespace-only value, matching the omitted-field call bucket for bucket. An
-   * aggregation hides the substitution better than a record list does — nothing in
-   * the buckets says which scope they cover.
-   */
-  it.each(['', '   '])(
+  it.each(['   ', '\t'])(
     'rejects stateProvince "%s" instead of aggregating the whole scope',
     async (blank) => {
       const ctx = createMockContext({ errors: gbifOccurrenceFacets.errors });
@@ -501,7 +480,9 @@ describe('gbifOccurrenceFacets', () => {
       });
       expect(input.stateProvince).toBe(blank);
 
-      const err = await gbifOccurrenceFacets.handler(input, ctx).catch((e: unknown) => e);
+      const err = await Promise.resolve(gbifOccurrenceFacets.handler(input, ctx)).catch(
+        (e: unknown) => e,
+      );
 
       expect(err).toMatchObject({ data: { reason: 'invalid_filter' } });
       expect((err as Error).message).toContain('stateProvince');
@@ -560,7 +541,7 @@ describe('gbifOccurrenceFacets', () => {
   it('flags an empty aggregation under a stateProvince filter as possibly a misspelling', async () => {
     mockGetOccurrenceFacets.mockResolvedValue({ count: 0, facets: [] });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifOccurrenceFacets.errors });
     const input = gbifOccurrenceFacets.input.parse({
       facet: 'YEAR',
       taxonKey: 212,
@@ -580,7 +561,7 @@ describe('gbifOccurrenceFacets', () => {
       facets: [{ field: 'YEAR', counts: [{ name: '2024', count: 100 }] }],
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifOccurrenceFacets.errors });
     const input = gbifOccurrenceFacets.input.parse({
       facet: 'YEAR',
       taxonKey: 212,
@@ -628,7 +609,7 @@ describe('gbifOccurrenceFacets', () => {
       ],
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifOccurrenceFacets.errors });
     const input = gbifOccurrenceFacets.input.parse({
       facet: 'DATASET_KEY',
       facetLimit: 3,
@@ -646,7 +627,7 @@ describe('gbifOccurrenceFacets', () => {
   it('defaults facetOffset to 0 and passes it to the service', async () => {
     mockGetOccurrenceFacets.mockResolvedValue({ count: 0, facets: [] });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifOccurrenceFacets.errors });
     const input = gbifOccurrenceFacets.input.parse({ facet: 'DATASET_KEY' });
     await gbifOccurrenceFacets.handler(input, ctx);
 
@@ -672,7 +653,7 @@ describe('gbifOccurrenceFacets', () => {
       ],
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifOccurrenceFacets.errors });
     const input = gbifOccurrenceFacets.input.parse({ facet: 'DATASET_KEY', facetLimit: 3 });
     await gbifOccurrenceFacets.handler(input, ctx);
 
@@ -688,7 +669,7 @@ describe('gbifOccurrenceFacets', () => {
       facets: [{ field: 'DATASET_KEY', counts: [{ name: 'ds-1', count: 100 }] }],
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifOccurrenceFacets.errors });
     const input = gbifOccurrenceFacets.input.parse({ facet: 'DATASET_KEY', facetLimit: 3 });
     await gbifOccurrenceFacets.handler(input, ctx);
 
@@ -714,7 +695,7 @@ describe('gbifOccurrenceFacets', () => {
       ],
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifOccurrenceFacets.errors });
     const input = gbifOccurrenceFacets.input.parse({
       facet: 'DATASET_KEY',
       facetLimit: 3,
@@ -749,7 +730,7 @@ describe('gbifOccurrenceFacets', () => {
       ],
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifOccurrenceFacets.errors });
     const input = gbifOccurrenceFacets.input.parse({ facet: 'DATASET_KEY', facetLimit: 2 });
     await gbifOccurrenceFacets.handler(input, ctx);
 
@@ -765,7 +746,7 @@ describe('gbifOccurrenceFacets', () => {
       facets: [{ field: 'DATASET_KEY', counts: [] }],
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifOccurrenceFacets.errors });
     const input = gbifOccurrenceFacets.input.parse({ facet: 'DATASET_KEY', facetLimit: 3 });
     await gbifOccurrenceFacets.handler(input, ctx);
 
@@ -858,7 +839,7 @@ describe('gbifOccurrenceFacets', () => {
       count: 0,
       facets: [{ field: 'COUNTRY', counts: [] }],
     });
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifOccurrenceFacets.errors });
     await gbifOccurrenceFacets.handler(
       gbifOccurrenceFacets.input.parse({
         facet: 'COUNTRY',
@@ -927,7 +908,7 @@ describe('gbifOccurrenceFacets occurrenceStatus and IUCN dimensions', () => {
   });
 
   it('scopes to PRESENT by default and announces it', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifOccurrenceFacets.errors });
     const input = gbifOccurrenceFacets.input.parse({ facet: 'COUNTRY', taxonKey: 5219404 });
     await gbifOccurrenceFacets.handler(input, ctx);
 
@@ -957,7 +938,7 @@ describe('gbifOccurrenceFacets occurrenceStatus and IUCN dimensions', () => {
       ],
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifOccurrenceFacets.errors });
     const input = gbifOccurrenceFacets.input.parse({
       facet: 'OCCURRENCE_STATUS',
       taxonKey: 2263005,
@@ -974,7 +955,7 @@ describe('gbifOccurrenceFacets occurrenceStatus and IUCN dimensions', () => {
   });
 
   it('keeps the empty-facet guidance alongside the scope announcement', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifOccurrenceFacets.errors });
     const input = gbifOccurrenceFacets.input.parse({ facet: 'YEAR' });
     await gbifOccurrenceFacets.handler(input, ctx);
 
@@ -984,7 +965,7 @@ describe('gbifOccurrenceFacets occurrenceStatus and IUCN dimensions', () => {
   });
 
   it('passes iucnRedListCategory as a scope and omits it when unset', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifOccurrenceFacets.errors });
     await gbifOccurrenceFacets.handler(
       gbifOccurrenceFacets.input.parse({ facet: 'COUNTRY', iucnRedListCategory: 'EN' }),
       ctx,
@@ -996,7 +977,7 @@ describe('gbifOccurrenceFacets occurrenceStatus and IUCN dimensions', () => {
 
     vi.clearAllMocks();
     mockGetOccurrenceFacets.mockResolvedValue({ count: 0, facets: [] });
-    const ctx2 = createMockContext();
+    const ctx2 = createMockContext({ errors: gbifOccurrenceFacets.errors });
     await gbifOccurrenceFacets.handler(
       gbifOccurrenceFacets.input.parse({ facet: 'COUNTRY' }),
       ctx2,
@@ -1209,20 +1190,20 @@ describe('gbifOccurrenceFacets at the maximum start offset', () => {
   });
 
   it('says GBIF serves no later page when a full page at the offset limit has a lookahead', async () => {
-    upstream(speciesPage(101));
+    upstream(speciesPage(1000));
     const result = await runToolContract(gbifOccurrenceFacets, {
       facet: 'SPECIES_KEY',
       facetOffset: 10_000,
-      facetLimit: 100,
+      facetLimit: 1000,
     });
 
     expect(result.isError).not.toBe(true);
-    expect(result.structuredContent?.counts).toHaveLength(100);
+    expect(result.structuredContent?.counts).toHaveLength(999);
     // The lookahead proves that the ranking continues past the reachable page.
     expect(result.structuredContent?.truncated).toBe(true);
     const notice = result.structuredContent?.notice as string;
     expect(notice).not.toContain('Re-call with facetOffset');
-    expect(notice).toContain('Showing 100 facet values; more remain');
+    expect(notice).toContain('Showing 999 facet values; more remain');
     expect(notice).toContain('facetOffset to 10,000');
     expect(notice).toContain('no later page');
     for (const filter of ['taxonKey', 'country', 'year', 'datasetKey'])
@@ -1244,7 +1225,7 @@ describe('gbifOccurrenceFacets at the maximum start offset', () => {
         facetOffset: offset,
         facetLimit: limit,
       });
-      const continuation = 'Re-call with facetOffset 10000 and facetLimit 100';
+      const continuation = 'Re-call with facetOffset 10000 and facetLimit 999';
       expect(result.structuredContent?.truncated).toBe(true);
       expect(result.structuredContent?.notice).toContain(continuation);
       expect(result.structuredContent?.notice).toContain(`first ${overlap} values overlap`);
@@ -1254,13 +1235,13 @@ describe('gbifOccurrenceFacets at the maximum start offset', () => {
   );
 
   it('reports exhaustion on an exactly full page with no lookahead at the maximum offset', async () => {
-    upstream(speciesPage(100));
+    upstream(speciesPage(999));
     const result = await runToolContract(gbifOccurrenceFacets, {
       facet: 'SPECIES_KEY',
       facetOffset: 10_000,
-      facetLimit: 100,
+      facetLimit: 999,
     });
-    expect(result.structuredContent?.counts).toHaveLength(100);
+    expect(result.structuredContent?.counts).toHaveLength(999);
     expect(result.structuredContent?.truncated).toBeUndefined();
     expect(result.structuredContent?.notice).not.toContain('more remain');
     expect(JSON.stringify(result.content)).not.toContain('Re-call with facetOffset');

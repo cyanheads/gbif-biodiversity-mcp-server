@@ -9,7 +9,13 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getGbifService } from '@/services/gbif/gbif-service.js';
 import { COUNTRY_FILTER_FORMS, countryValue, normalizeCountryFilters } from '../country-filters.js';
 import { clampReadLimit, readLimitSchema } from '../read-limits.js';
-import { escapeMarkdownText, firstBlankFilter, isGbifUuid, stripHtml } from '../utils.js';
+import {
+  blankTextFilterViolation,
+  escapeMarkdownText,
+  isGbifUuid,
+  omitEmptyFilters,
+  stripHtml,
+} from '../utils.js';
 
 /**
  * Largest `offset + limit` GBIF's `/dataset/search` serves, whatever the filter. A
@@ -77,7 +83,7 @@ export const gbifSearchDatasets = tool('gbif_search_datasets', {
       .string()
       .optional()
       .describe(
-        'Free-text search across dataset title and description. Omit the field to browse without a term — a blank or whitespace-only value is rejected rather than sent, because GBIF answers a blank one with every indexed dataset and a whitespace-only one with none, and neither is the search a caller who filled the field was asking for.',
+        'Free-text search across dataset title and description. An empty string leaves this filter unset. Whitespace alone is invalid.',
       ),
     type: z
       .enum(['OCCURRENCE', 'CHECKLIST', 'METADATA', 'SAMPLING_EVENT'])
@@ -88,19 +94,19 @@ export const gbifSearchDatasets = tool('gbif_search_datasets', {
     publishingCountry: countryValue
       .optional()
       .describe(
-        `Country of the organization that published the dataset. Use a value from a PUBLISHING_COUNTRY facet on gbif_occurrence_facets. ${COUNTRY_FILTER_FORMS}`,
+        `Country of the organization that published the dataset. Use a value from a PUBLISHING_COUNTRY facet on gbif_occurrence_facets. ${COUNTRY_FILTER_FORMS} An empty string leaves this filter unset. Whitespace alone is invalid.`,
       ),
     publishingOrg: z
       .string()
       .optional()
       .describe(
-        'UUID (8-4-4-4-12 hex, lowercase — GBIF matches these two keys case-sensitively, so an upper-cased rendering of a real key matches nothing) of the organization that published the dataset — the organization whose data it is, and the question a key from gbif_search_publishers is usually asking. The organization that serves it is hostingOrg, which matches a different set. Supplied together the two filters are intersected, not combined, so the same key in both fields returns only what that organization both published and serves.',
+        'UUID (8-4-4-4-12 hex, lowercase — GBIF matches these two keys case-sensitively, so an upper-cased rendering of a real key matches nothing) of the organization that published the dataset — the organization whose data it is, and the question a key from gbif_search_publishers is usually asking. The organization that serves it is hostingOrg, which matches a different set. Supplied together the two filters are intersected, not combined, so the same key in both fields returns only what that organization both published and serves. An empty string leaves this filter unset. Whitespace alone is invalid.',
       ),
     hostingOrg: z
       .string()
       .optional()
       .describe(
-        'UUID (8-4-4-4-12 hex, lowercase — matched case-sensitively, as publishingOrg is) of the organization whose installation serves the dataset — distinct from the organization that published it, which is publishingOrg. Most organizations publish through an installation someone else runs, so a key from gbif_search_publishers matches nothing here for them. Supplied together the two filters are intersected, not combined.',
+        'UUID (8-4-4-4-12 hex, lowercase — matched case-sensitively, as publishingOrg is) of the organization whose installation serves the dataset — distinct from the organization that published it, which is publishingOrg. Most organizations publish through an installation someone else runs, so a key from gbif_search_publishers matches nothing here for them. Supplied together the two filters are intersected, not combined. An empty string leaves this filter unset. Whitespace alone is invalid.',
       ),
     limit: readLimitSchema(z.number().int().min(1), 1000)
       .default(20)
@@ -184,15 +190,15 @@ export const gbifSearchDatasets = tool('gbif_search_datasets', {
     {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.InvalidParams,
-      when: 'A string filter was supplied blank or whitespace-only, publishingOrg or hostingOrg is not a lowercase 8-4-4-4-12 hex UUID, publishingCountry names no country in the GBIF vocabulary, or GBIF rejected another filter value as malformed.',
+      when: 'A string filter contains only whitespace, publishingOrg or hostingOrg is not a lowercase 8-4-4-4-12 hex UUID, publishingCountry names no country in the GBIF vocabulary, or GBIF rejected another filter value as malformed.',
       recovery:
-        'A blank filter is not a way to skip one — omit the field instead. Supply publishingOrg and hostingOrg exactly as gbif_search_publishers returns them in its key field — lowercase 8-4-4-4-12 hex; an organization name is not a key, and an upper-cased rendering matches nothing. publishingCountry takes a GBIF code, exact title, or enum name, ignoring case. Take a canonical code from a PUBLISHING_COUNTRY facet on gbif_occurrence_facets.',
+        'To skip a text filter, omit it or send an empty string. Supply publishingOrg and hostingOrg exactly as gbif_search_publishers returns them in its key field — lowercase 8-4-4-4-12 hex; an organization name is not a key, and an upper-cased rendering matches nothing. publishingCountry takes a GBIF code, exact title, or enum name, ignoring case. Take a canonical code from a PUBLISHING_COUNTRY facet on gbif_occurrence_facets.',
     },
   ],
 
   async handler(input, ctx) {
     const clamp = clampReadLimit(input.limit, 1000, 'gbif_search_datasets', 'limit', ctx);
-    input = { ...input, limit: clamp.applied };
+    input = { ...omitEmptyFilters(input), limit: clamp.applied };
     ctx.log.info('Searching datasets', { q: input.q, type: input.type });
 
     // On the applied limit, so a clamped page that fits is still sent.
@@ -203,37 +209,10 @@ export const gbifSearchDatasets = tool('gbif_search_datasets', {
       );
     }
 
-    /**
-     * `q` is checked on presence rather than on a non-blank value, because
-     * `/dataset/search` answers the two blank forms two different ways and neither
-     * is the search that was asked for: `?q=` returns all 123,527 indexed datasets,
-     * `?q=%20%20` returns none. One space between the whole index and an empty page
-     * is not a distinction a caller can plan around.
-     */
-    const blankFilter = firstBlankFilter({ q: input.q });
-    if (blankFilter) {
-      throw ctx.fail(
-        'invalid_filter',
-        `${blankFilter} was supplied blank. Omit the field to leave it unfiltered — a blank value is not a way to skip a filter.`,
-      );
-    }
+    const violation = blankTextFilterViolation({ q: input.q });
+    if (violation) throw ctx.fail('invalid_filter', violation);
 
-    /**
-     * Checked whenever the key is present rather than only when it is non-blank,
-     * and against the lowercase form rather than `isGbifUuid`'s case-insensitive
-     * one. Both departures close a silent wrong answer `/dataset/search` gives on
-     * these two parameters specifically. An empty value answers 200 with all
-     * 123,527 indexed datasets, so a `?.trim()` guard would hand the entire index
-     * to a caller who believes they filtered by organization. And the two
-     * organization filters are matched case-sensitively — `publishingOrg` at
-     * 0D72DD7F-6F05-46AF-85C2-8B6E77CE5534 answers 200 with 0 where the same key
-     * lowercased answers 3 — unlike `datasetKey` on the occurrence routes, which
-     * resolves either case, so the shared UUID check is not tightened for it.
-     * Kept in the handler rather than a Zod pattern because it catches both the
-     * silent class and the malformed one while carrying the invalid_filter reason
-     * and its recovery hint; a schema rejection arrives as -32602 under the
-     * framework's generic invalid_arguments reason, which no contract can reach.
-     */
+    // Unlike occurrence UUIDs, the registry matches organization keys case-sensitively.
     for (const [field, value] of [
       ['publishingOrg', input.publishingOrg],
       ['hostingOrg', input.hostingOrg],

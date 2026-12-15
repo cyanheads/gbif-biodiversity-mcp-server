@@ -3,6 +3,8 @@
  * @module services/gbif/types
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
+
 // ─── Taxonomy ─────────────────────────────────────────────────────────────────
 
 /**
@@ -127,6 +129,7 @@ export type RawChecklistSpeciesMatch = {
 /** Raw response from /species/{key} */
 export type RawSpeciesRecord = {
   key?: number;
+  deleted?: string | null;
   nubKey?: number;
   datasetKey?: string;
   nameKey?: number;
@@ -401,7 +404,7 @@ export type License = (typeof LICENSE_VALUES)[number];
 
 /**
  * Biological occurrence filters accepted by GBIF occurrence search, each under the
- * name the occurrence tools take it by; `OCCURRENCE_FILTER_TABLE` names the parameter
+ * name the occurrence tools take it by; `OCCURRENCE_FILTER_PARAMS` names the parameter
  * it is sent as. A member left `undefined` is not sent, so a tool can hand over its
  * parsed filter fields as-is. The four that take an array — taxonKey,
  * checklistTaxonKey, country, and basisOfRecord — send one repeated parameter per
@@ -438,59 +441,54 @@ export type OccurrenceFilters = {
   datasetKey?: string | undefined;
   publishingOrg?: string | undefined;
   occurrenceStatus?: OccurrenceStatus | undefined;
-  iucnRedListCategory?: IucnRedListCategory | undefined;
+  iucnRedListCategory?: IucnRedListCategory | IucnRedListCategory[] | undefined;
   gadmGid?: string | undefined;
   catalogNumber?: string | undefined;
   institutionCode?: string | undefined;
   recordedBy?: string | undefined;
-  mediaType?: MediaType | undefined;
-  typeStatus?: TypeStatus | undefined;
-  establishmentMeans?: EstablishmentMeans | undefined;
-  license?: License | undefined;
+  mediaType?: MediaType | MediaType[] | undefined;
+  typeStatus?: TypeStatus | TypeStatus[] | undefined;
+  establishmentMeans?: EstablishmentMeans | EstablishmentMeans[] | undefined;
+  license?: License | License[] | undefined;
 };
 
-/**
- * Exhaustive over `OccurrenceFilters` by construction — `satisfies` rejects a
- * missing key as well as an extra one — so a filter cannot be added to the type
- * without a place in the table the service forwards and the tools echo. `true`
- * sends a filter under its own name; a string names the parameter it is sent as
- * instead, while `scope` still echoes the name the caller used.
- */
-const OCCURRENCE_FILTER_TABLE = {
-  taxonKey: true,
-  checklistTaxonKey: 'taxonKey',
-  checklistKey: true,
-  scientificName: true,
-  country: true,
-  publishingCountry: true,
-  stateProvince: true,
-  gadmGid: true,
-  decimalLatitude: true,
-  decimalLongitude: true,
-  geometry: true,
-  geoDistance: true,
-  year: true,
-  month: true,
-  eventDate: true,
-  basisOfRecord: true,
-  hasCoordinate: true,
-  hasGeospatialIssue: true,
-  isInCluster: true,
-  coordinateUncertaintyInMeters: true,
-  elevation: true,
-  depth: true,
-  datasetKey: true,
-  publishingOrg: true,
-  catalogNumber: true,
-  institutionCode: true,
-  recordedBy: true,
-  mediaType: true,
-  typeStatus: true,
-  establishmentMeans: true,
-  license: true,
-  occurrenceStatus: true,
-  iucnRedListCategory: true,
-} as const satisfies Record<keyof OccurrenceFilters, true | string>;
+/** GBIF predicate key or spatial operator for each filter. A null mapping requires GET. */
+export const OCCURRENCE_FILTER_TABLE = {
+  taxonKey: 'TAXON_KEY',
+  checklistTaxonKey: 'TAXON_KEY',
+  checklistKey: 'CHECKLIST_KEY',
+  // GET resolves names to taxa and unions them with taxonKey. SCIENTIFIC_NAME does neither.
+  scientificName: null,
+  country: 'COUNTRY',
+  publishingCountry: 'PUBLISHING_COUNTRY',
+  stateProvince: 'STATE_PROVINCE',
+  gadmGid: 'GADM_GID',
+  decimalLatitude: 'DECIMAL_LATITUDE',
+  decimalLongitude: 'DECIMAL_LONGITUDE',
+  geometry: 'within',
+  geoDistance: 'geoDistance',
+  year: 'YEAR',
+  month: 'MONTH',
+  eventDate: 'EVENT_DATE',
+  basisOfRecord: 'BASIS_OF_RECORD',
+  hasCoordinate: 'HAS_COORDINATE',
+  hasGeospatialIssue: 'HAS_GEOSPATIAL_ISSUE',
+  isInCluster: 'IS_IN_CLUSTER',
+  coordinateUncertaintyInMeters: 'COORDINATE_UNCERTAINTY_IN_METERS',
+  elevation: 'ELEVATION',
+  depth: 'DEPTH',
+  datasetKey: 'DATASET_KEY',
+  publishingOrg: 'PUBLISHING_ORG',
+  catalogNumber: 'CATALOG_NUMBER',
+  institutionCode: 'INSTITUTION_CODE',
+  recordedBy: 'RECORDED_BY',
+  mediaType: 'MEDIA_TYPE',
+  typeStatus: 'TYPE_STATUS',
+  establishmentMeans: 'ESTABLISHMENT_MEANS',
+  license: 'LICENSE',
+  occurrenceStatus: 'OCCURRENCE_STATUS',
+  iucnRedListCategory: 'IUCN_RED_LIST_CATEGORY',
+} as const satisfies Record<keyof OccurrenceFilters, string | null>;
 
 /**
  * Every occurrence filter, in the order search, count, and facets forward it to
@@ -502,13 +500,40 @@ export const OCCURRENCE_FILTER_KEYS = Object.keys(
 ) as readonly (keyof OccurrenceFilters)[];
 
 /** Each occurrence filter with the `/occurrence/search` parameter it is sent as, in the same order. */
-export const OCCURRENCE_FILTER_PARAMS = Object.entries(OCCURRENCE_FILTER_TABLE).map(
-  ([key, param]) => [key, param === true ? key : param],
-) as readonly (readonly [keyof OccurrenceFilters, string])[];
+export const OCCURRENCE_FILTER_PARAMS = OCCURRENCE_FILTER_KEYS.map(
+  (key) => [key, key === 'checklistTaxonKey' ? 'taxonKey' : key] as const,
+);
+
+/** Experimental links carry a string gbifId inside the record and reasons beside it. */
+export const relatedOccurrencesResponse = z.object({
+  relatedOccurrences: z.array(
+    z
+      .object({
+        occurrence: z.object({
+          gbifId: z
+            .string()
+            .regex(/^[0-9]+$/)
+            .transform(Number)
+            .pipe(z.int().positive()),
+        }),
+        reasons: z.array(z.string().refine((reason) => reason.trim().length > 0)).min(1),
+      })
+      .transform(({ occurrence, reasons }) => ({ key: occurrence.gbifId, reasons })),
+  ),
+});
 
 /** Raw occurrence record from /occurrence/search or /occurrence/{key} */
 export type RawOccurrenceRecord = {
   key?: number;
+  /** Alternate taxonomic interpretations indexed by checklist UUID. */
+  classifications?: Record<
+    string,
+    {
+      usage?: RawChecklistUsage;
+      acceptedUsage?: RawChecklistUsage;
+      taxonomicStatus?: string;
+    }
+  >;
   datasetKey?: string;
   occurrenceID?: string;
   kingdomKey?: number;
@@ -654,6 +679,9 @@ export type FacetLabelKind = 'taxon' | 'colTaxon' | 'dataset' | 'organization' |
 
 export type RawDatasetRecord = {
   key?: string;
+  duplicateOfDatasetKey?: string | null;
+  version?: string | null;
+  pubDate?: string | null;
   doi?: string;
   type?: string;
   title?: string;
@@ -673,7 +701,7 @@ export type RawDatasetRecord = {
   createdBy?: string;
   modifiedBy?: string;
   created?: string;
-  modified?: string;
+  modified?: string | null;
   deleted?: string;
   contacts?: RawContact[];
   temporalCoverages?: RawTemporalCoverage[];

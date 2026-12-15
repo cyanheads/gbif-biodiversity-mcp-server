@@ -13,7 +13,7 @@ import { escapeMarkdownText, stripHtml } from '../utils.js';
 export const gbifGetSpecies = tool('gbif_get_species', {
   title: 'Get Species Record',
   description:
-    'Fetch a single taxon usage by its GBIF taxon key, from the GBIF backbone or any other checklist. Returns full classification, authorship, taxonomic status, vernacular name, descendant count, and publication reference. Use after gbif_match_species when you need the complete record rather than the match summary, or on a taxon usage key from gbif_search_species. datasetKey names the checklist the record belongs to, and key and the rank, parent, and accepted keys are taxon usage keys of that checklist. nubKey is the mapped backbone key, the one the occurrence tools take as taxonKey; it is absent where the backbone has no mapping. When taxonomicStatus is SYNONYM, acceptedKey and accepted fields identify the accepted taxon. The extinct field is absent (not false) on most records — only present on explicitly flagged taxa.',
+    'Fetch a single taxon usage by its GBIF taxon key, from the GBIF backbone or any other checklist. Returns full classification, authorship, taxonomic status, vernacular name, descendant count, and publication reference. Use after gbif_match_species when you need the complete record rather than the match summary, or on a taxon usage key from gbif_search_species. datasetKey names the checklist the record belongs to, and key and the rank, parent, and accepted keys are taxon usage keys of that checklist. For a current usage, pass the mapped backbone key (nubKey) to occurrence tools as taxonKey. If deleted is present or nubKey is missing, resolve the name with gbif_match_species first. When taxonomicStatus is SYNONYM, acceptedKey and accepted fields identify the accepted taxon. The extinct field is absent (not false) on most records — only present on explicitly flagged taxa.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     // 0 is the backbone kingdom incertae sedis; no negative key names a taxon.
@@ -38,7 +38,13 @@ export const gbifGetSpecies = tool('gbif_get_species', {
       .number()
       .optional()
       .describe(
-        'Mapped backbone taxon key for occurrence queries, when GBIF supplies it. Otherwise resolve the name with gbif_match_species.',
+        'Mapped backbone taxon key for occurrence queries, when GBIF supplies it. Otherwise resolve the name with gbif_match_species. For a deleted usage, resolve the name again even if nubKey is present.',
+      ),
+    deleted: z
+      .string()
+      .optional()
+      .describe(
+        'GBIF deletion timestamp. The usage is historical even when its taxonomic status is ACCEPTED.',
       ),
     scientificName: z.string().optional().describe('Full scientific name with authorship.'),
     canonicalName: z.string().optional().describe('Scientific name without authorship.'),
@@ -54,12 +60,14 @@ export const gbifGetSpecies = tool('gbif_get_species', {
     numDescendants: z
       .number()
       .optional()
-      .describe('Count of descendant taxa under this taxon in its source checklist.'),
+      .describe(
+        'Count of descendant taxa under this taxon in its source checklist. A deleted usage can retain a historical count.',
+      ),
     numOccurrences: z
       .number()
       .optional()
       .describe(
-        'Occurrence record count, when GBIF includes one. Its taxon record endpoint does not, so this is normally absent — count with gbif_count_occurrences, passing nubKey as taxonKey, instead.',
+        'Normally absent. For a current usage pass nubKey as taxonKey to gbif_count_occurrences. For a deleted usage first resolve the name with gbif_match_species.',
       ),
     publishedIn: z.string().optional().describe('Original description citation when available.'),
     extinct: z
@@ -118,6 +126,13 @@ export const gbifGetSpecies = tool('gbif_get_species', {
     parent: z.string().optional().describe('Name of the immediate parent taxon.'),
   }),
 
+  enrichment: {
+    notice: z
+      .string()
+      .optional()
+      .describe('How to resolve a historical usage before counting occurrences.'),
+  },
+
   errors: [
     {
       reason: 'not_found',
@@ -154,8 +169,15 @@ export const gbifGetSpecies = tool('gbif_get_species', {
       throw ctx.fail('not_found', notFoundMessage);
     }
 
+    if (raw.deleted != null) {
+      ctx.enrich.notice(
+        'This usage is historical. Resolve the name with gbif_match_species before counting occurrences.',
+      );
+    }
+
     return {
       key: raw.key,
+      deleted: raw.deleted ?? undefined,
       // As GBIF sends them: an unmapped usage has no nubKey, and none is inferred from key.
       datasetKey: raw.datasetKey,
       nubKey: raw.nubKey,
@@ -215,6 +237,7 @@ export const gbifGetSpecies = tool('gbif_get_species', {
     if (result.canonicalName || result.scientificName) {
       lines.push(`## ${result.canonicalName ?? result.scientificName}`);
     }
+    if (result.deleted != null) lines.push(`**Deleted:** ${escapeMarkdownText(result.deleted)}`);
     if (result.key != null) lines.push(`**Taxon usage key:** ${result.key}`);
     if (result.datasetKey != null) lines.push(`**Dataset key:** ${result.datasetKey}`);
     if (result.nubKey != null) lines.push(`**Backbone key:** ${result.nubKey}`);

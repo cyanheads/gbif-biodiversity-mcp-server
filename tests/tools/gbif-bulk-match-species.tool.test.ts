@@ -3,9 +3,10 @@
  * @module tests/tools/gbif-bulk-match-species.tool.test
  */
 
-import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { gbifBulkMatchSpecies } from '@/mcp-server/tools/definitions/gbif-bulk-match-species.tool.js';
+import { firstText, required, runToolContract } from '../helpers/tool-contract.js';
 
 vi.mock('@/services/gbif/gbif-service.js', () => ({
   getGbifService: vi.fn(),
@@ -256,7 +257,7 @@ describe('gbifBulkMatchSpecies', () => {
   });
 
   it('matches multiple names and preserves input order', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifBulkMatchSpecies.errors });
     const input = gbifBulkMatchSpecies.input.parse({
       names: ['Zzxqq notaspecies', 'Panthera leo', 'Pantera leo'],
     });
@@ -271,6 +272,9 @@ describe('gbifBulkMatchSpecies', () => {
     ]);
 
     const [none, exact, fuzzy] = result.results;
+    assert.isDefined(none);
+    assert.isDefined(exact);
+    assert.isDefined(fuzzy);
     expect(none.matchType).toBe('NONE');
     expect(none.taxonKey).toBeUndefined();
 
@@ -405,7 +409,7 @@ describe('gbifBulkMatchSpecies', () => {
   it('renders a caller-supplied name in its row heading literally', () => {
     const name = 'Quercus *robur*\n## Injected heading';
     const blocks = gbifBulkMatchSpecies.format!({ results: [{ name, matchType: 'NONE' }] });
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
 
     expect(text).toBe(
       '## Quercus &#42;robur&#42;&#10;&#35;&#35; Injected heading\n**Match type:** NONE',
@@ -427,6 +431,7 @@ describe('gbifBulkMatchSpecies', () => {
       .results;
     expect(exact).not.toHaveProperty('note');
     expect(higher).toMatchObject({ taxonKey: 2490714, matchType: 'HIGHERRANK' });
+    assert.isDefined(higher);
     const note = higher.note as string;
     for (const text of [
       'HIGHERRANK',
@@ -449,6 +454,7 @@ describe('gbifBulkMatchSpecies', () => {
 
     expect(result.isError).not.toBe(true);
     const [entry] = (result.structuredContent as { results: Record<string, unknown>[] }).results;
+    assert.isDefined(entry);
     expect(entry).toMatchObject({ taxonKey: 5959091, matchedTaxonKey: 2497867 });
     const note = entry.note as string;
     expect(note).toContain('Nyctea, rank GENUS, a synonym');
@@ -471,6 +477,7 @@ describe('gbifBulkMatchSpecies', () => {
 
     expect(result.isError).not.toBe(true);
     const [entry] = (result.structuredContent as { results: Record<string, unknown>[] }).results;
+    assert.isDefined(entry);
     expect(entry).toMatchObject({ name: 'Oenanthe', matchType: 'NONE' });
     expect(entry).not.toHaveProperty('taxonKey');
     expect(entry.note).toBe(
@@ -482,17 +489,17 @@ describe('gbifBulkMatchSpecies', () => {
   });
 
   it('returns matchType NONE for an unmatched name without sinking the batch', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifBulkMatchSpecies.errors });
     const input = gbifBulkMatchSpecies.input.parse({
       names: ['Panthera leo', 'Zzxqq notaspecies'],
     });
     const result = await gbifBulkMatchSpecies.handler(input, ctx);
 
-    expect(result.results[0].matchType).toBe('EXACT');
-    expect(result.results[0].taxonKey).toBe(5219404);
-    expect(result.results[1].matchType).toBe('NONE');
-    expect(result.results[1].taxonKey).toBeUndefined();
-    expect(result.results[1].scientificName).toBeUndefined();
+    expect(required(result.results[0]).matchType).toBe('EXACT');
+    expect(required(result.results[0]).taxonKey).toBe(5219404);
+    expect(required(result.results[1]).matchType).toBe('NONE');
+    expect(required(result.results[1]).taxonKey).toBeUndefined();
+    expect(required(result.results[1]).scientificName).toBeUndefined();
   });
 
   it('isolates a per-name lookup failure as matchType ERROR', async () => {
@@ -501,17 +508,17 @@ describe('gbifBulkMatchSpecies', () => {
       return MATCHES['Panthera leo'];
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifBulkMatchSpecies.errors });
     const input = gbifBulkMatchSpecies.input.parse({ names: ['Panthera leo', 'boom'] });
     const result = await gbifBulkMatchSpecies.handler(input, ctx);
 
-    expect(result.results[0].matchType).toBe('EXACT');
-    expect(result.results[0].taxonKey).toBe(5219404);
+    expect(required(result.results[0]).matchType).toBe('EXACT');
+    expect(required(result.results[0]).taxonKey).toBe(5219404);
     // The failed name degrades to ERROR with the reason — the batch still resolves.
-    expect(result.results[1].name).toBe('boom');
-    expect(result.results[1].matchType).toBe('ERROR');
-    expect(result.results[1].error).toContain('GBIF API unavailable');
-    expect(result.results[1].taxonKey).toBeUndefined();
+    expect(required(result.results[1]).name).toBe('boom');
+    expect(required(result.results[1]).matchType).toBe('ERROR');
+    expect(required(result.results[1]).error).toContain('GBIF API unavailable');
+    expect(required(result.results[1]).taxonKey).toBeUndefined();
     expect(result.results[1]).not.toHaveProperty('note');
   });
 
@@ -528,24 +535,24 @@ describe('gbifBulkMatchSpecies', () => {
       confidence: 98,
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifBulkMatchSpecies.errors });
     const input = gbifBulkMatchSpecies.input.parse({ names: ['Felis leo'] });
     const result = await gbifBulkMatchSpecies.handler(input, ctx);
 
-    expect(result.results[0].taxonKey).toBe(5219404);
-    expect(result.results[0].matchedTaxonKey).toBe(7630906);
-    expect(result.results[0].status).toBe('SYNONYM');
+    expect(required(result.results[0]).taxonKey).toBe(5219404);
+    expect(required(result.results[0]).matchedTaxonKey).toBe(7630906);
+    expect(required(result.results[0]).status).toBe('SYNONYM');
     // A plain (non-HIGHERRANK) synonym carries no note.
     expect(result.results[0]).not.toHaveProperty('note');
   });
 
   it('omits matchedTaxonKey on an accepted entry', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifBulkMatchSpecies.errors });
     const input = gbifBulkMatchSpecies.input.parse({ names: ['Panthera leo'] });
     const result = await gbifBulkMatchSpecies.handler(input, ctx);
 
-    expect(result.results[0].taxonKey).toBe(5219404);
-    expect(result.results[0].matchedTaxonKey).toBeUndefined();
+    expect(required(result.results[0]).taxonKey).toBe(5219404);
+    expect(required(result.results[0]).matchedTaxonKey).toBeUndefined();
   });
 
   /**
@@ -565,13 +572,13 @@ describe('gbifBulkMatchSpecies', () => {
       return MATCHES['Panthera leo'];
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifBulkMatchSpecies.errors });
     const input = gbifBulkMatchSpecies.input.parse({ names: ['Panthera leo', 'boom'] });
     const result = await gbifBulkMatchSpecies.handler(input, ctx);
 
-    expect(result.results[1].matchType).toBe('ERROR');
-    expect(result.results[1].reason).toBe('invalid_filter');
-    expect(result.results[0].matchType).toBe('EXACT');
+    expect(required(result.results[1]).matchType).toBe('ERROR');
+    expect(required(result.results[1]).reason).toBe('invalid_filter');
+    expect(required(result.results[0]).matchType).toBe('EXACT');
   });
 
   /**
@@ -586,7 +593,10 @@ describe('gbifBulkMatchSpecies', () => {
       throw reason;
     });
 
-    const ctx = createMockContext({ signal: controller.signal });
+    const ctx = createMockContext({
+      errors: gbifBulkMatchSpecies.errors,
+      signal: controller.signal,
+    });
     const input = gbifBulkMatchSpecies.input.parse({ names: ['Panthera leo', 'Pantera leo'] });
 
     await expect(gbifBulkMatchSpecies.handler(input, ctx)).rejects.toBe(reason);
@@ -595,17 +605,17 @@ describe('gbifBulkMatchSpecies', () => {
   it('leaves reason absent when the failure carried no classification', async () => {
     mockMatchSpecies.mockRejectedValue(new Error('socket hang up'));
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifBulkMatchSpecies.errors });
     const input = gbifBulkMatchSpecies.input.parse({ names: ['Panthera leo'] });
     const result = await gbifBulkMatchSpecies.handler(input, ctx);
 
-    expect(result.results[0].matchType).toBe('ERROR');
-    expect(result.results[0].error).toContain('socket hang up');
-    expect(result.results[0].reason).toBeUndefined();
+    expect(required(result.results[0]).matchType).toBe('ERROR');
+    expect(required(result.results[0]).error).toContain('socket hang up');
+    expect(required(result.results[0]).reason).toBeUndefined();
   });
 
   it('honors the strict flag', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifBulkMatchSpecies.errors });
     const input = gbifBulkMatchSpecies.input.parse({ names: ['Panthera leo'], strict: true });
     await gbifBulkMatchSpecies.handler(input, ctx);
 
@@ -616,7 +626,7 @@ describe('gbifBulkMatchSpecies', () => {
   });
 
   it('defaults strict to false', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifBulkMatchSpecies.errors });
     const input = gbifBulkMatchSpecies.input.parse({ names: ['Panthera leo'] });
     await gbifBulkMatchSpecies.handler(input, ctx);
 
@@ -634,11 +644,11 @@ describe('gbifBulkMatchSpecies', () => {
       confidence: 90,
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifBulkMatchSpecies.errors });
     const input = gbifBulkMatchSpecies.input.parse({ names: ['birds'] });
     const result = await gbifBulkMatchSpecies.handler(input, ctx);
 
-    const entry = result.results[0];
+    const entry = required(result.results[0]);
     expect(entry.taxonKey).toBe(9999);
     expect(entry.matchType).toBe('HIGHERRANK');
     expect(entry.scientificName).toBeUndefined();
@@ -701,7 +711,7 @@ describe('gbifBulkMatchSpecies', () => {
       ],
     });
 
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     expect(text).toContain('Panthera leo');
     expect(text).toContain('5219404');
     expect(text).toContain('EXACT');
@@ -724,6 +734,54 @@ describe('gbifBulkMatchSpecies', () => {
 
   /** #81 — a kingdom per entry, sent for that name only. */
   describe('entry kingdom', () => {
+    it('flags a kingdom mismatch only on affected rows and keeps higher-rank guidance', async () => {
+      const match = { usageKey: 2877951, matchType: 'EXACT', kingdom: 'Plantae' };
+      mockMatchSpecies
+        .mockResolvedValueOnce(match)
+        .mockResolvedValueOnce(match)
+        .mockResolvedValueOnce({
+          usageKey: 1,
+          rank: 'KINGDOM',
+          matchType: 'HIGHERRANK',
+          kingdom: 'Animalia',
+        });
+      const result = await runToolContract(gbifBulkMatchSpecies, {
+        names: [
+          { name: 'Quercus', kingdom: 'Animlia' },
+          { name: 'Quercus', kingdom: ' plantae ' },
+          { name: 'Panthera xyzzyqq', kingdom: 'Animlia' },
+        ],
+      });
+      const rows = gbifBulkMatchSpecies.output.parse(result.structuredContent).results;
+      expect(rows[0]).toMatchObject({
+        taxonKey: 2877951,
+        note: expect.stringContaining('Plantae'),
+      });
+      expect(rows[1]?.note).toBeUndefined();
+      expect(rows[2]?.note).toMatch(/HIGHERRANK.*Kingdom mismatch.*Animalia/);
+      expect(textOf(result.content).match(/Kingdom mismatch/g)).toHaveLength(2);
+      expect(textOf(result.content)).toContain('Plantae');
+    });
+
+    it('reports a Catalogue of Life kingdom mismatch even when a domain is present', async () => {
+      mockMatchChecklistSpecies.mockResolvedValueOnce({
+        usage: { key: '8W2YL' },
+        diagnostics: { matchType: 'EXACT' },
+        classification: [
+          { rank: 'DOMAIN', name: 'Eukaryota' },
+          { rank: 'KINGDOM', name: 'Plantae' },
+        ],
+      });
+      const result = await runToolContract(gbifBulkMatchSpecies, {
+        names: [{ name: 'Quercus', kingdom: 'Animlia' }],
+        checklistKey: COL_XR,
+      });
+      expect(result.structuredContent?.results).toMatchObject([
+        { checklistTaxonKey: '8W2YL', note: expect.stringContaining('Plantae') },
+      ]);
+      expect(textOf(result.content)).toMatch(/Kingdom mismatch.*Plantae/);
+    });
+
     it('resolves cross-kingdom homonyms entry by entry', async () => {
       const result = await runToolContract(gbifBulkMatchSpecies, {
         names: [
@@ -742,6 +800,7 @@ describe('gbifBulkMatchSpecies', () => {
         result.structuredContent as { results: Record<string, unknown>[] }
       ).results;
       expect(tie).toMatchObject({ name: 'Oenanthe', matchType: 'NONE' });
+      assert.isDefined(tie);
       expect(tie.note).toContain('Resubmit this name as an entry with kingdom set');
       expect(bird).toMatchObject({ name: 'Oenanthe', taxonKey: 2492483, matchType: 'EXACT' });
       expect(plant).toMatchObject({ name: 'Prunella', taxonKey: 2926553, matchType: 'EXACT' });
@@ -772,6 +831,7 @@ describe('gbifBulkMatchSpecies', () => {
       });
 
       const [entry] = (result.structuredContent as { results: Record<string, unknown>[] }).results;
+      assert.isDefined(entry);
       expect(entry.note).toBe('GBIF reported "Multiple equal matches for Oenanthe".');
     });
 
@@ -845,7 +905,7 @@ describe('gbifBulkMatchSpecies', () => {
           { name: 'Panthera leo' },
         ],
       });
-      const text = blocks[0].type === 'text' ? blocks[0].text : '';
+      const text = firstText(blocks);
 
       expect(text).toBe(
         [
@@ -915,6 +975,7 @@ describe('gbifBulkMatchSpecies', () => {
       expect(bird).toMatchObject({ checklistTaxonKey: '679P', matchType: 'EXACT' });
       expect(bird).not.toHaveProperty('taxonKey');
       expect(tie).toMatchObject({ matchType: 'NONE' });
+      assert.isDefined(tie);
       expect(tie.note).toContain('Multiple equal matches for Oenanthe');
       const text = textOf(result.content);
       expect(text).toContain('**Checklist taxon key:** 32NH2');
@@ -929,6 +990,7 @@ describe('gbifBulkMatchSpecies', () => {
       });
 
       const [entry] = (result.structuredContent as { results: Record<string, unknown>[] }).results;
+      assert.isDefined(entry);
       expect(entry).toMatchObject({ checklistTaxonKey: '3DQQ', acceptedName: 'Bubo' });
       expect(entry.note).toContain('checklistTaxonKey 3DQQ is its accepted taxon, Bubo');
       expect(entry.note).toContain(

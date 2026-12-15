@@ -9,19 +9,13 @@ import { getGbifService } from '@/services/gbif/gbif-service.js';
 import { clampReadLimit, readLimitSchema } from '../read-limits.js';
 import { escapeMarkdownText } from '../utils.js';
 
-/** Pagination guidance when end of records is reached. */
-function buildNotice(args: {
-  childCount: number;
-  endOfRecords: boolean;
-  offset: number;
-}): string | undefined {
-  const { childCount, endOfRecords, offset } = args;
-  if (childCount === 0 && endOfRecords) {
-    if (offset > 0)
-      return `No children in this page at offset ${offset}. Reset offset to 0 or reduce it to revisit earlier pages.`;
-    return 'This taxon has no direct children in its source checklist.';
-  }
-  return;
+/** An empty final page can belong to a historical usage, a leaf or an exhausted list. */
+function buildNotice(offset: number, deleted: string | null | undefined): string {
+  if (deleted != null)
+    return `GBIF deleted this usage on ${deleted}. Resolve the name with gbif_match_species before looking up current children.`;
+  if (offset > 0)
+    return `No children in this page at offset ${offset}. Reset offset to 0 or reduce it to revisit earlier pages.`;
+  return 'This taxon has no direct children in its source checklist.';
 }
 
 export const gbifGetSpeciesChildren = tool('gbif_get_species_children', {
@@ -109,7 +103,7 @@ export const gbifGetSpeciesChildren = tool('gbif_get_species_children', {
       .string()
       .optional()
       .describe(
-        'Guidance when a valid taxon has no children, more pages remain, or an oversized limit was clamped. Absent when none applies.',
+        'Deletion timestamp for a historical parent on an empty final page, or guidance on empty results, pagination and limit adjustments.',
       ),
   },
 
@@ -158,11 +152,12 @@ export const gbifGetSpeciesChildren = tool('gbif_get_species_children', {
     const limit = raw.limit ?? input.limit;
     const endOfRecords = raw.endOfRecords ?? true;
 
-    // GBIF /species/{key}/children returns [] for both nonexistent keys and taxa with no children.
-    // When empty and end of records, verify the taxon exists to distinguish the two cases.
+    // GBIF also returns [] for missing and deleted parents.
+    let notice: string | undefined;
     if (children.length === 0 && endOfRecords) {
       try {
-        await getGbifService().getSpecies(input.taxonKey, ctx);
+        const parent = await getGbifService().getSpecies(input.taxonKey, ctx);
+        notice = buildNotice(offset, parent.deleted);
       } catch (err) {
         if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
           throw ctx.fail(
@@ -192,7 +187,6 @@ export const gbifGetSpeciesChildren = tool('gbif_get_species_children', {
           .join(' '),
       });
     }
-    const notice = buildNotice({ childCount: children.length, endOfRecords, offset });
     const combinedNotice = [clamp.notice, notice].filter(Boolean).join(' ');
     if (endOfRecords && combinedNotice) ctx.enrich.notice(combinedNotice);
 

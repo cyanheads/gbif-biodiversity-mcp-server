@@ -3,7 +3,7 @@
  * @module tests/tools/security.test
  */
 
-import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { gbifCountOccurrences } from '@/mcp-server/tools/definitions/gbif-count-occurrences.tool.js';
 import { gbifGetDataset } from '@/mcp-server/tools/definitions/gbif-get-dataset.tool.js';
@@ -15,6 +15,7 @@ import { gbifSearchDatasets } from '@/mcp-server/tools/definitions/gbif-search-d
 import { gbifSearchOccurrences } from '@/mcp-server/tools/definitions/gbif-search-occurrences.tool.js';
 import { gbifSearchPublishers } from '@/mcp-server/tools/definitions/gbif-search-publishers.tool.js';
 import { gbifSearchSpecies } from '@/mcp-server/tools/definitions/gbif-search-species.tool.js';
+import { runToolContract } from '../helpers/tool-contract.js';
 
 vi.mock('@/services/gbif/gbif-service.js', () => ({
   getGbifService: vi.fn(),
@@ -81,21 +82,21 @@ describe('Input injection — string parameters do not crash handlers', () => {
     });
 
     it(`gbif_search_species survives q="${injection.slice(0, 30)}"`, async () => {
-      const ctx = createMockContext();
+      const ctx = createMockContext({ errors: gbifSearchSpecies.errors });
       const input = gbifSearchSpecies.input.parse({ q: injection });
       const result = await gbifSearchSpecies.handler(input, ctx);
       expect(result.taxa).toBeDefined();
     });
 
     it(`gbif_search_datasets survives q="${injection.slice(0, 30)}"`, async () => {
-      const ctx = createMockContext();
+      const ctx = createMockContext({ errors: gbifSearchDatasets.errors });
       const input = gbifSearchDatasets.input.parse({ q: injection });
       const result = await gbifSearchDatasets.handler(input, ctx);
       expect(result.datasets).toBeDefined();
     });
 
     it(`gbif_search_publishers survives q="${injection.slice(0, 30)}"`, async () => {
-      const ctx = createMockContext();
+      const ctx = createMockContext({ errors: gbifSearchPublishers.errors });
       const input = gbifSearchPublishers.input.parse({ q: injection });
       const result = await gbifSearchPublishers.handler(input, ctx);
       expect(result.publishers).toBeDefined();
@@ -170,30 +171,27 @@ describe('UUID-typed inputs reject before reaching GBIF', () => {
       const ctx = createMockContext({ errors: def.errors });
       const input = def.input.parse({ ...extra, [field]: "' OR '1'='1" });
 
-      const err = await def.handler(input as never, ctx).catch((e: unknown) => e);
+      const err = await Promise.resolve(def.handler(input as never, ctx)).catch((e: unknown) => e);
 
       expect(err).toMatchObject({ data: { reason: 'invalid_filter' } });
       expect(mockSearch).not.toHaveBeenCalled();
     });
 
-    /**
-     * #52, #53 — the empty string is the one malformed key GBIF answers with a wrong
-     * result instead of an error: every route behind these fields ignores a blank
-     * parameter and returns the unfiltered scope, so a guard that skipped blank values
-     * dropped the filter and handed back everything under the caller's own belief that
-     * the query was scoped. Whitespace alone does the same on `/occurrence/search`, and
-     * `isGbifUuid` catches both because it neither trims nor accepts an empty match.
-     */
-    it.each(['', '   '])(`${name} rejects "%s" as invalid_filter`, async (blank) => {
-      const ctx = createMockContext({ errors: def.errors });
-      const input = def.input.parse({ ...extra, [field]: blank });
-      expect((input as Record<string, unknown>)[field]).toBe(blank);
+    it.each(def === gbifGetDataset ? ['', '   '] : ['\t', '   '])(
+      `${name} rejects "%s" as invalid_filter`,
+      async (blank) => {
+        const ctx = createMockContext({ errors: def.errors });
+        const input = def.input.parse({ ...extra, [field]: blank });
+        expect((input as Record<string, unknown>)[field]).toBe(blank);
 
-      const err = await def.handler(input as never, ctx).catch((e: unknown) => e);
+        const err = await Promise.resolve(def.handler(input as never, ctx)).catch(
+          (e: unknown) => e,
+        );
 
-      expect(err).toMatchObject({ data: { reason: 'invalid_filter' } });
-      expect(mockSearch).not.toHaveBeenCalled();
-    });
+        expect(err).toMatchObject({ data: { reason: 'invalid_filter' } });
+        expect(mockSearch).not.toHaveBeenCalled();
+      },
+    );
 
     /**
      * A padded key is forwarded verbatim, not trimmed, so accepting one would let a
@@ -207,7 +205,7 @@ describe('UUID-typed inputs reject before reaching GBIF', () => {
       const input = def.input.parse({ ...extra, [field]: padded });
       expect((input as Record<string, unknown>)[field]).toBe(padded);
 
-      const err = await def.handler(input as never, ctx).catch((e: unknown) => e);
+      const err = await Promise.resolve(def.handler(input as never, ctx)).catch((e: unknown) => e);
 
       expect(err).toMatchObject({ data: { reason: 'invalid_filter' } });
       expect(mockSearch).not.toHaveBeenCalled();
@@ -215,24 +213,7 @@ describe('UUID-typed inputs reject before reaching GBIF', () => {
   }
 });
 
-/**
- * #54 — the counterpart table to the UUID one above, for the filters with no shape
- * to check. Every one of them used to be spread behind a `?.trim()` test, so a blank
- * value was dropped rather than sent and GBIF answered the unfiltered scope:
- * `stateProvince: ""` returns all 60,290,950 records of a `taxonKey=212` +
- * `country=GB` scope where `England` returns 47,672,439, and `scientificName`,
- * `year`, `geometry`, the coordinate ranges, and `coordinateUncertaintyInMeters`
- * each behave the same way on that route. Whitespace alone does too. Where the
- * upstream answer differs — `/dataset/search?q=%20%20` returns none where `?q=`
- * returns all 123,527 — the guard still fires, because one space between the whole
- * index and an empty page is not a distinction a caller can plan around.
- *
- * `gbif_search_species` exposes `kingdom`, `family`, and `genus`, and they join the
- * table now that they scope: each is resolved to a backbone key and forwarded as
- * `higherTaxonKey`, so a blank one names no taxon. Rejecting it by field beats
- * reporting that the empty string matched no backbone family.
- */
-describe('Blank filters reject before reaching GBIF', () => {
+describe('Whitespace-only filters reject before reaching GBIF', () => {
   const mockCall = vi.fn();
 
   beforeEach(() => {
@@ -350,24 +331,20 @@ describe('Blank filters reject before reaching GBIF', () => {
 
   for (const { name, def, extra, fields } of blankInputs) {
     for (const [field, realValue] of Object.entries(fields)) {
-      it.each(['', '   '])(`${name}.${field} rejects "%s" as invalid_filter`, async (blank) => {
+      it.each(['\t', '   '])(`${name}.${field} rejects "%s" as invalid_filter`, async (blank) => {
         const ctx = createMockContext({ errors: def.errors });
         const input = def.input.parse({ ...extra, [field]: blank });
         expect((input as Record<string, unknown>)[field]).toBe(blank);
 
-        const err = await def.handler(input as never, ctx).catch((e: unknown) => e);
+        const err = await Promise.resolve(def.handler(input as never, ctx)).catch(
+          (e: unknown) => e,
+        );
 
         expect(err).toMatchObject({ data: { reason: 'invalid_filter' } });
         expect((err as Error).message).toContain(field);
         expect(mockCall).not.toHaveBeenCalled();
       });
 
-      /**
-       * A value that is not blank still reaches GBIF untouched — the guard rejects
-       * exactly the set the old `?.trim()` test dropped and narrows nothing else.
-       * Parsing pins the field as declared too: an undeclared key is stripped by
-       * Zod, so every rejection above would hold against a tool that never had it.
-       */
       it(`${name}.${field} forwards "${realValue}" unchanged`, () => {
         const parsed = def.input.parse({ ...extra, [field]: realValue }) as Record<string, unknown>;
         expect(parsed[field]).toBe(realValue);
@@ -466,7 +443,7 @@ describe('country filters reject unknown values before calling GBIF', () => {
         'gb ',
         ' GB',
         'G',
-        '',
+        ' ',
       ]) {
         it(`${name}.${field} rejects ${JSON.stringify(value)} locally`, async () => {
           vi.mocked(getGbifService).mockClear();
@@ -505,13 +482,7 @@ describe('gbif_search_publishers.country stays unconstrained', () => {
     });
   }
 
-  /**
-   * #53 — the one country value the registry answers wrongly rather than loudly is a
-   * blank one, which returns all 3,561 organizations. It is rejected in the handler
-   * rather than by a schema pattern, so the schema still parses it: pinning that here
-   * keeps the two halves from being conflated into a pattern this route cannot take.
-   */
-  it('parses an empty country and leaves rejecting it to the handler', () => {
+  it('parses an empty country for the handler to omit', () => {
     expect(gbifSearchPublishers.input.parse({ country: '' }).country).toBe('');
   });
 });
@@ -540,7 +511,7 @@ describe('Oversized input handling', () => {
   });
 
   it('gbif_search_species handles very long q string', async () => {
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifSearchSpecies.errors });
     const input = gbifSearchSpecies.input.parse({ q: 'B'.repeat(5000) });
     const result = await gbifSearchSpecies.handler(input, ctx);
     expect(result.taxa).toBeDefined();
@@ -559,7 +530,7 @@ describe('Oversized input handling', () => {
   it('gbif_search_occurrences caps oversized limits before upstream work', async () => {
     await gbifSearchOccurrences.handler(
       gbifSearchOccurrences.input.parse({ limit: 301 }),
-      createMockContext(),
+      createMockContext({ errors: gbifSearchOccurrences.errors }),
     );
     expect(mockSearch).toHaveBeenCalledWith(
       expect.objectContaining({ limit: 300 }),
@@ -574,7 +545,7 @@ describe('Oversized input handling', () => {
   it('gbif_search_species caps oversized limits before upstream work', async () => {
     await gbifSearchSpecies.handler(
       gbifSearchSpecies.input.parse({ limit: 1001 }),
-      createMockContext(),
+      createMockContext({ errors: gbifSearchSpecies.errors }),
     );
     expect(mockSearch).toHaveBeenCalledWith(
       expect.objectContaining({ limit: 1000 }),
@@ -646,10 +617,12 @@ describe('Secret non-leakage', () => {
       countOccurrences: vi.fn().mockRejectedValue(upstream),
     } as never);
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifCountOccurrences.errors });
     const input = gbifCountOccurrences.input.parse({ taxonKey: 1 });
 
-    const err = await gbifCountOccurrences.handler(input, ctx).catch((e: unknown) => e);
+    const err = await Promise.resolve(gbifCountOccurrences.handler(input, ctx)).catch(
+      (e: unknown) => e,
+    );
     expect(err).toBe(upstream);
     expect(JSON.stringify({ message: (err as Error).message, ...(err as object) })).not.toMatch(
       /API_KEY|SECRET|PASSWORD|TOKEN/i,
@@ -665,7 +638,9 @@ describe('Secret non-leakage', () => {
     const ctx = createMockContext({ errors: gbifSearchOccurrences.errors });
     const input = gbifSearchOccurrences.input.parse({});
 
-    const err = await gbifSearchOccurrences.handler(input, ctx).catch((e: unknown) => e);
+    const err = await Promise.resolve(gbifSearchOccurrences.handler(input, ctx)).catch(
+      (e: unknown) => e,
+    );
     expect(err).toBe(upstream);
     expect((err as Error).message).toBe('Internal failure at /home/app/src');
   });

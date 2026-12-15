@@ -7,7 +7,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getGbifService } from '@/services/gbif/gbif-service.js';
 import { clampReadLimit, readLimitSchema } from '../read-limits.js';
-import { escapeMarkdownText, firstBlankFilter } from '../utils.js';
+import { blankTextFilterViolation, escapeMarkdownText, omitEmptyFilters } from '../utils.js';
 
 /** Empty-result and pagination-overshoot guidance. */
 function buildNotice(args: {
@@ -40,26 +40,13 @@ export const gbifSearchPublishers = tool('gbif_search_publishers', {
       .string()
       .optional()
       .describe(
-        'Name fragment to search for. Matches organization names. Omit the field to browse without a term — a blank or whitespace-only value is rejected rather than sent, because the registry answers either with every registered organization.',
+        'Name fragment to search for. Matches organization names. An empty string leaves this filter unset. Whitespace alone is invalid.',
       ),
-    /**
-     * Deliberately unpatterned, unlike the country codes on the occurrence tools
-     * and `publishingCountry` on `gbif_search_datasets`. Those hit
-     * `/occurrence/search` and `/dataset/search`, which parse a code and then
-     * match the verbatim stored string, so `gb` and `GBR` answer 200 with zero
-     * rows — a silent wrong answer a `^[A-Z]{2}$` pattern removes.
-     * `/organization` resolves the parsed country instead of the string: `gb`
-     * returns the same 223 organizations as `GB`, and `USA` the same 499 as
-     * `US`. Every form the pattern would reject answers correctly here but one —
-     * the empty string, which the registry reads as no filter at all — and the
-     * handler rejects that value on its own, so the pattern would buy nothing
-     * and cost the forms that work.
-     */
     country: z
       .string()
       .optional()
       .describe(
-        'ISO 3166-1 country code to filter organizations by country. The alpha-2 form ("GB") is canonical; unlike the country codes on the occurrence tools and gbif_search_datasets, this one also resolves the alpha-3 form ("GBR") and is case-insensitive, because the registry endpoint matches the parsed country rather than the string. A value GBIF cannot parse as a country errors rather than returning an empty list. Omit the field to search every country — an empty string is rejected rather than read as no filter, because the registry answers a blank country with every registered organization.',
+        'ISO 3166-1 country code. The registry accepts alpha-2 ("GB"), alpha-3 ("GBR") and GBIF enum names ("UNITED_KINGDOM") in any letter case. An empty string searches every country. Whitespace alone is invalid.',
       ),
     limit: readLimitSchema(z.number().int().min(1), 1000)
       .default(20)
@@ -104,50 +91,18 @@ export const gbifSearchPublishers = tool('gbif_search_publishers', {
     {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.InvalidParams,
-      when: 'q was supplied blank or whitespace-only, country is the empty string, or GBIF could not parse the country value as a country.',
+      when: 'q or country contains only whitespace, or GBIF could not parse the country value.',
       recovery:
-        'A blank filter is not a way to skip one — omit the field instead. Supply country as an ISO 3166-1 alpha-2 code such as US, GB, or SE. GBIF also parses the alpha-3 code (GBR) and its own enum name for a country (UNITED_KINGDOM, or United Kingdom), but no other name: Britain, UK, and numeric codes fail.',
+        'To skip a text filter, omit it or send an empty string. Supply country as an ISO 3166-1 alpha-2 code such as US, GB, or SE. GBIF also parses the alpha-3 code (GBR) and its own enum name for a country (UNITED_KINGDOM, or United Kingdom), but no other name: Britain, UK, and numeric codes fail.',
     },
   ],
 
   async handler(input, ctx) {
     const clamp = clampReadLimit(input.limit, 1000, 'gbif_search_publishers', 'limit', ctx);
-    input = { ...input, limit: clamp.applied };
+    input = { ...omitEmptyFilters(input), limit: clamp.applied };
     ctx.log.info('Searching publishers', { q: input.q, country: input.country });
-    /**
-     * `q` takes the shared blank check; `country` below does not, and the split is
-     * upstream behavior rather than an inconsistency. `/organization` drops a blank
-     * `q` in either form — `?q=` and `?q=%20%20` each answer with all 3,561
-     * registered organizations against 460 for `museum` — so both are silent. On
-     * `country` only the empty string is silent; whitespace draws
-     * `400 Cannot parse    into a known Country`, an error naming the value, which
-     * the service already tags `invalid_filter` with this tool's own hint.
-     */
-    const blankFilter = firstBlankFilter({ q: input.q });
-    if (blankFilter) {
-      throw ctx.fail(
-        'invalid_filter',
-        `${blankFilter} was supplied blank. Omit the field to leave it unfiltered — a blank value is not a way to skip a filter.`,
-      );
-    }
-
-    /**
-     * The empty string is the one country value the registry answers quietly.
-     * `/organization` resolves the parsed country, so `gb`, `gbr`, and `GBR` all
-     * answer correctly — which is why the schema carries no shape pattern — and a
-     * value it cannot parse, whitespace alone included, draws a 400 the service tags
-     * `invalid_filter`. But `/organization?country=` answers 200 with all 3,561
-     * registered organizations, so a `?.trim()` guard dropped the filter and handed
-     * back the whole registry to a caller who believed they had narrowed it to one
-     * country — 223 for GB. Rejecting it is the treatment `^[A-Z]{2}$` already gives a
-     * blank value on every other country field in this server.
-     */
-    if (input.country === '') {
-      throw ctx.fail(
-        'invalid_filter',
-        'country was supplied as an empty string, which filters nothing. Omit it to search every country.',
-      );
-    }
+    const violation = blankTextFilterViolation({ q: input.q });
+    if (violation) throw ctx.fail('invalid_filter', violation);
 
     const raw = await getGbifService().searchPublishers(
       {

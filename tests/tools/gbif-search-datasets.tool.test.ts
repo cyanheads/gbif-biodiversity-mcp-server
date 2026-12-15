@@ -5,9 +5,10 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { gbifSearchDatasets } from '@/mcp-server/tools/definitions/gbif-search-datasets.tool.js';
+import { firstText, required, runToolContract } from '../helpers/tool-contract.js';
 
 vi.mock('@/services/gbif/gbif-service.js', () => ({
   getGbifService: vi.fn(),
@@ -44,12 +45,12 @@ describe('gbifSearchDatasets', () => {
       endOfRecords: false,
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifSearchDatasets.errors });
     const input = gbifSearchDatasets.input.parse({ q: 'eBird' });
     const result = await gbifSearchDatasets.handler(input, ctx);
 
     expect(result.datasets).toHaveLength(1);
-    const ds = result.datasets[0];
+    const ds = required(result.datasets[0]);
     expect(ds.key).toBe('abc-def-123');
     expect(ds.title).toBe('eBird Basic Dataset');
     expect(ds.type).toBe('OCCURRENCE');
@@ -249,11 +250,11 @@ describe('gbifSearchDatasets', () => {
       endOfRecords: true,
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifSearchDatasets.errors });
     const input = gbifSearchDatasets.input.parse({});
     const result = await gbifSearchDatasets.handler(input, ctx);
 
-    expect(result.datasets[0].recordCount).toBe(999);
+    expect(required(result.datasets[0]).recordCount).toBe(999);
   });
 
   it('falls back to recordCount when numRecords absent', async () => {
@@ -265,11 +266,11 @@ describe('gbifSearchDatasets', () => {
       endOfRecords: true,
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifSearchDatasets.errors });
     const input = gbifSearchDatasets.input.parse({});
     const result = await gbifSearchDatasets.handler(input, ctx);
 
-    expect(result.datasets[0].recordCount).toBe(777);
+    expect(required(result.datasets[0]).recordCount).toBe(777);
   });
 
   it('truncates description to 300 chars and flags descriptionTruncated', async () => {
@@ -282,12 +283,12 @@ describe('gbifSearchDatasets', () => {
       endOfRecords: true,
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifSearchDatasets.errors });
     const input = gbifSearchDatasets.input.parse({});
     const result = await gbifSearchDatasets.handler(input, ctx);
 
-    expect(result.datasets[0].description).toHaveLength(300);
-    expect(result.datasets[0].descriptionTruncated).toBe(true);
+    expect(required(result.datasets[0]).description).toHaveLength(300);
+    expect(required(result.datasets[0]).descriptionTruncated).toBe(true);
   });
 
   it('does not flag descriptionTruncated for a description under 300 chars', async () => {
@@ -299,12 +300,12 @@ describe('gbifSearchDatasets', () => {
       endOfRecords: true,
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifSearchDatasets.errors });
     const input = gbifSearchDatasets.input.parse({});
     const result = await gbifSearchDatasets.handler(input, ctx);
 
-    expect(result.datasets[0].description).toBe('Short description.');
-    expect(result.datasets[0].descriptionTruncated).toBe(false);
+    expect(required(result.datasets[0]).description).toBe('Short description.');
+    expect(required(result.datasets[0]).descriptionTruncated).toBe(false);
   });
 
   it('enriches with notice on empty results', async () => {
@@ -316,7 +317,7 @@ describe('gbifSearchDatasets', () => {
       endOfRecords: true,
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifSearchDatasets.errors });
     const input = gbifSearchDatasets.input.parse({ q: 'nonexistent' });
     const result = await gbifSearchDatasets.handler(input, ctx);
 
@@ -336,7 +337,7 @@ describe('gbifSearchDatasets', () => {
       endOfRecords: true,
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifSearchDatasets.errors });
     const input = gbifSearchDatasets.input.parse({
       type: 'CHECKLIST',
       publishingCountry: 'DE',
@@ -349,7 +350,7 @@ describe('gbifSearchDatasets', () => {
     );
   });
 
-  it.each(['XX', 'Britain', '840', '', ' '])(
+  it.each(['XX', 'Britain', '840', '\t', ' '])(
     'rejects an unresolved publishingCountry %j without sending it to GBIF',
     async (publishingCountry) => {
       const result = await runToolContract(gbifSearchDatasets, { publishingCountry });
@@ -426,27 +427,22 @@ describe('gbifSearchDatasets', () => {
     );
   });
 
-  /**
-   * Both silent classes, alongside the malformed one GBIF answers with a 400.
-   * An empty organization value returns all 123,527 indexed datasets, so a guard
-   * that skipped blank values would hand the whole index to a caller who believed
-   * they had filtered by organization. And these two parameters are matched
-   * case-sensitively — `publishingOrg` upper-cased answers 0 where the same key
-   * lowercased answers 3 — so an upper-cased key is a wrong answer, not an error.
-   */
+  // Registry organization keys match case-sensitively.
   it.each([
     ['publishingOrg', 'not-a-uuid'],
-    ['publishingOrg', ''],
+    ['publishingOrg', ' '],
     ['publishingOrg', '0D72DD7F-6F05-46AF-85C2-8B6E77CE5534'],
     ['publishingOrg', '0d72dd7f-6F05-46af-85c2-8b6e77ce5534'],
     ['hostingOrg', 'not-a-uuid'],
-    ['hostingOrg', ''],
+    ['hostingOrg', ' '],
     ['hostingOrg', '07F617D0-C688-11D8-BF62-B8A03C50A862'],
   ])('rejects %s "%s" as invalid_filter without calling GBIF', async (field, value) => {
     const ctx = createMockContext({ errors: gbifSearchDatasets.errors });
     const input = gbifSearchDatasets.input.parse({ [field]: value });
 
-    const err = await gbifSearchDatasets.handler(input, ctx).catch((e: unknown) => e);
+    const err = await Promise.resolve(gbifSearchDatasets.handler(input, ctx)).catch(
+      (e: unknown) => e,
+    );
 
     expect(err).toMatchObject({ data: { reason: 'invalid_filter' } });
     expect((err as Error).message).toContain(field);
@@ -519,18 +515,14 @@ describe('gbifSearchDatasets', () => {
     }
   });
 
-  /**
-   * #54 — the forward tested `?.trim()`, so a blank q was dropped. `/dataset/search`
-   * answers the two blank forms two different ways and neither is the search that was
-   * asked for: `?q=` returns all 123,527 indexed datasets, exactly what the same call
-   * returns with no q at all, and `?q=%20%20` returns none, against 1,193 for `moths`.
-   */
-  it.each(['', '   '])('rejects q "%s" instead of browsing the whole index', async (blank) => {
+  it.each(['\t', '   '])('rejects q "%s" instead of browsing the whole index', async (blank) => {
     const ctx = createMockContext({ errors: gbifSearchDatasets.errors });
     const input = gbifSearchDatasets.input.parse({ q: blank });
     expect(input.q).toBe(blank);
 
-    const err = await gbifSearchDatasets.handler(input, ctx).catch((e: unknown) => e);
+    const err = await Promise.resolve(gbifSearchDatasets.handler(input, ctx)).catch(
+      (e: unknown) => e,
+    );
 
     expect(err).toMatchObject({ data: { reason: 'invalid_filter' } });
     expect((err as Error).message).toContain('q');
@@ -565,11 +557,11 @@ describe('gbifSearchDatasets', () => {
       endOfRecords: true,
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: gbifSearchDatasets.errors });
     const input = gbifSearchDatasets.input.parse({});
     const result = await gbifSearchDatasets.handler(input, ctx);
 
-    const ds = result.datasets[0];
+    const ds = required(result.datasets[0]);
     expect(ds.key).toBe('sparse-key');
     expect(ds.title).toBeUndefined();
     expect(ds.description).toBeUndefined();
@@ -592,7 +584,7 @@ describe('gbifSearchDatasets', () => {
       ],
     };
     const blocks = gbifSearchDatasets.format!(output);
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     expect(text).toContain('abc-def-123');
     expect(text).toContain('eBird Basic Dataset');
     expect(text).toContain('OCCURRENCE');
@@ -619,7 +611,7 @@ describe('gbifSearchDatasets', () => {
         { key: 'b', title: 'B', recordCount: 61357 },
       ],
     });
-    const countedText = counted[0].type === 'text' ? counted[0].text : '';
+    const countedText = firstText(counted);
     expect(countedText).toContain('absences included');
     expect(countedText).toContain('gbif_count_occurrences');
     expect(countedText.match(/absences included/g)).toHaveLength(1);
@@ -627,7 +619,7 @@ describe('gbifSearchDatasets', () => {
     const uncounted = gbifSearchDatasets.format!({
       datasets: [{ key: 'c', title: 'C' }],
     });
-    const uncountedText = uncounted[0].type === 'text' ? uncounted[0].text : '';
+    const uncountedText = firstText(uncounted);
     expect(uncountedText).not.toContain('absences included');
   });
 
@@ -637,14 +629,14 @@ describe('gbifSearchDatasets', () => {
         { key: 'a', title: 'A', description: 'x'.repeat(300), descriptionTruncated: true },
       ],
     });
-    const truncatedText = truncated[0].type === 'text' ? truncated[0].text : '';
+    const truncatedText = firstText(truncated);
     expect(truncatedText).toContain('description truncated');
     expect(truncatedText).toContain('gbif_get_dataset');
 
     const full = gbifSearchDatasets.format!({
       datasets: [{ key: 'b', title: 'B', description: 'Short.', descriptionTruncated: false }],
     });
-    const fullText = full[0].type === 'text' ? full[0].text : '';
+    const fullText = firstText(full);
     expect(fullText).toContain('Short&#46;');
     expect(fullText).not.toContain('description truncated');
   });
@@ -679,7 +671,7 @@ describe('gbifSearchDatasets', () => {
 
       expect(result.isError).not.toBe(true);
       expect(mockSearchDatasets).toHaveBeenCalledTimes(1);
-      expect(mockSearchDatasets.mock.calls[0][0]).toMatchObject({ offset, limit });
+      expect(required(mockSearchDatasets.mock.calls[0])[0]).toMatchObject({ offset, limit });
     });
 
     it.each([
@@ -776,7 +768,7 @@ describe('gbifSearchDatasets', () => {
       const content = JSON.stringify(result.content);
       expect(content).toContain('limit requested 1001; applied 1000.');
       expect(content).toContain('125,458 datasets match');
-      expect(mockSearchDatasets.mock.calls[0][0]).toMatchObject({ limit: 1000 });
+      expect(required(mockSearchDatasets.mock.calls[0])[0]).toMatchObject({ limit: 1000 });
     });
 
     /** A past-end page under the ceiling is still served, with the existing past-end notice. */
@@ -795,7 +787,10 @@ describe('gbifSearchDatasets', () => {
       expect(result.structuredContent?.notice).toBe(
         'Offset 124980 exceeds totalCount (65347). Reset offset to 0 or reduce it below 65347 to page through results.',
       );
-      expect(mockSearchDatasets.mock.calls[0][0]).toMatchObject({ offset: 124_980, limit: 20 });
+      expect(required(mockSearchDatasets.mock.calls[0])[0]).toMatchObject({
+        offset: 124_980,
+        limit: 20,
+      });
     });
   });
 });

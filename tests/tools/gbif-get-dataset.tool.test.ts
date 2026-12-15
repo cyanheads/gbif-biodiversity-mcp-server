@@ -4,9 +4,10 @@
  */
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { gbifGetDataset } from '@/mcp-server/tools/definitions/gbif-get-dataset.tool.js';
+import { firstText, required, runToolContract } from '../helpers/tool-contract.js';
 
 vi.mock('@/services/gbif/gbif-service.js', () => ({
   getGbifService: vi.fn(),
@@ -47,6 +48,60 @@ describe('gbifGetDataset', () => {
     } as never);
   });
 
+  it('keeps the requested dataset’s citation and own count when GBIF links a duplicate', async () => {
+    mockGetDataset.mockResolvedValue({
+      key: EBIRD_KEY,
+      duplicateOfDatasetKey: INAT_KEY,
+      citation: { text: 'Original citation' },
+      numRecords: 17,
+    });
+    const result = await runToolContract(gbifGetDataset, { datasetKey: EBIRD_KEY });
+    expect(result.structuredContent).toMatchObject({
+      key: EBIRD_KEY,
+      citationText: 'Original citation',
+      recordCount: 17,
+    });
+    expect(firstText(result.content)).toContain('Original citation');
+    expect(mockGetDataset).toHaveBeenCalledTimes(1);
+  });
+
+  it('warns against summing possible duplicates under the title even when deleted', async () => {
+    mockGetDataset.mockResolvedValue({
+      key: EBIRD_KEY,
+      title: 'Survey',
+      deleted: '2026-11-10T20:11:45.006+00:00',
+      duplicateOfDatasetKey: INAT_KEY,
+      version: 'v*1*',
+      numRecords: 0,
+    });
+    const result = await runToolContract(gbifGetDataset, { datasetKey: EBIRD_KEY });
+    const text = firstText(result.content);
+    expect(text.split('\n')[1]).toContain(INAT_KEY);
+    expect(text).toMatch(/do not sum/i);
+    expect(text).toContain('**Deleted:**');
+    expect(text).toContain('v&#42;1&#42;');
+    expect(result.structuredContent).toMatchObject({ version: 'v*1*', recordCount: 0 });
+  });
+
+  it('omits null provenance fields and gives no duplicate warning without a link', async () => {
+    mockGetDataset.mockResolvedValue({
+      key: EBIRD_KEY,
+      duplicateOfDatasetKey: null,
+      pubDate: null,
+      modified: null,
+      version: null,
+      numRecords: 0,
+    });
+    const result = await runToolContract(gbifGetDataset, { datasetKey: EBIRD_KEY });
+    expect(JSON.parse(JSON.stringify(result.structuredContent))).toEqual({
+      key: EBIRD_KEY,
+      recordCount: 0,
+    });
+    expect(firstText(result.content)).not.toMatch(
+      /duplicate|version|published|registry entry|sum/i,
+    );
+  });
+
   it('returns full dataset record', async () => {
     mockGetDataset.mockResolvedValue({
       key: EBIRD_KEY,
@@ -83,8 +138,8 @@ describe('gbifGetDataset', () => {
     expect(result.publishingCountry).toBe('US');
     expect(result.recordCount).toBe(1500000000);
     expect(result.contacts).toHaveLength(1);
-    expect(result.contacts![0].firstName).toBe('Brian');
-    expect(result.contacts![0].email).toEqual(['bls63@cornell.edu']);
+    expect(required(result.contacts![0]).firstName).toBe('Brian');
+    expect(required(result.contacts![0]).email).toEqual(['bls63@cornell.edu']);
   });
 
   /**
@@ -259,7 +314,7 @@ describe('gbifGetDataset', () => {
       title: 'Visuelle undersøkelser',
       recordCount: 30622351,
     });
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
 
     expect(text).toContain('30,622,351');
     expect(text).toContain('absences included');
@@ -308,7 +363,7 @@ describe('gbifGetDataset', () => {
     const input = gbifGetDataset.input.parse({ datasetKey: INAT_KEY });
     const result = await gbifGetDataset.handler(input, ctx);
 
-    expect(result.contacts![0].email).toBeUndefined();
+    expect(required(result.contacts![0]).email).toBeUndefined();
   });
 
   it('caps contacts at the default contactLimit and reports full counts', async () => {
@@ -322,8 +377,8 @@ describe('gbifGetDataset', () => {
     expect(result.contacts).toHaveLength(10);
     expect(result.contactsTotal).toBe(42);
     expect(result.contactsReturned).toBe(10);
-    expect(result.contacts![0].firstName).toBe('First0');
-    expect(result.contacts![9].firstName).toBe('First9');
+    expect(required(result.contacts![0]).firstName).toBe('First0');
+    expect(required(result.contacts![9]).firstName).toBe('First9');
   });
 
   it('honors an explicit contactLimit', async () => {
@@ -436,7 +491,7 @@ describe('gbifGetDataset', () => {
       contactsReturned: 10,
       contacts: makeContacts(10),
     });
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     expect(text).toContain('10 of 42');
   });
 
@@ -500,7 +555,7 @@ describe('gbifGetDataset', () => {
       temporalCoverages: [{ start: '1800-01-01', end: '2024-12-31' }],
       geographicCoverages: [{ description: 'Worldwide' }],
     });
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     expect(text).toContain('1800-01-01');
     expect(text).toContain('2024-12-31');
     expect(text).toContain('Worldwide');
@@ -619,7 +674,7 @@ describe('gbifGetDataset', () => {
       citationText: 'Sullivan et al. 2009. eBird.',
     };
     const blocks = gbifGetDataset.format!(output);
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     expect(text).toContain(EBIRD_KEY);
     expect(text).toContain('eBird Basic Dataset');
     expect(text).toContain('OCCURRENCE');

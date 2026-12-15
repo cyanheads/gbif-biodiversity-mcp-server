@@ -5,13 +5,13 @@
 
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
-import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { gbifCountOccurrences } from '@/mcp-server/tools/definitions/gbif-count-occurrences.tool.js';
 import { gbifGetDataset } from '@/mcp-server/tools/definitions/gbif-get-dataset.tool.js';
 import { gbifOccurrenceFacets } from '@/mcp-server/tools/definitions/gbif-occurrence-facets.tool.js';
 import { gbifSearchOccurrences } from '@/mcp-server/tools/definitions/gbif-search-occurrences.tool.js';
 import { initGbifService } from '@/services/gbif/gbif-service.js';
+import { runToolContract } from '../helpers/tool-contract.js';
 
 const geometry = 'POLYGON ((-4 38, -3 38, -3 39, -4 39, -4 38))';
 const html =
@@ -53,6 +53,59 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('occurrence request rejection', () => {
+  it.each(occurrenceCalls)('stops a long GET on VCL failed for $name', async ({ run }) => {
+    vi.useFakeTimers();
+    try {
+      const fetch = reply(
+        '<!DOCTYPE html><html><head><title>503 VCL failed</title></head></html>',
+        503,
+        'text/html',
+      );
+      const pending = run({
+        scientificName: 'Panthera leo',
+        geometry: `POLYGON((${'1 2,'.repeat(1000)}1 2))`,
+      });
+      await vi.advanceTimersByTimeAsync(30000);
+      const result = await pending;
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(result.structuredContent?.error).toMatchObject({
+        data: {
+          reason: 'invalid_filter',
+          status: 503,
+          recovery: { hint: expect.stringContaining('fewer polygon vertices') },
+        },
+      });
+      expect(JSON.stringify(result.content)).toContain('fewer polygon vertices');
+      expect(JSON.stringify(result)).not.toContain('Panthera leo');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it.each([
+    ['GET', geometry, 'https://api.gbif.org/v1/occurrence/search?geometry=POLYGON'],
+    [
+      'POST',
+      `POLYGON((${'1 2,'.repeat(1000)}1 2))`,
+      'https://api.gbif.org/v1/occurrence/search/predicate',
+    ],
+  ])('withholds the reflected %s URL even for plain text', async (_, polygon, url) => {
+    reply(`Rejected request to ${url}`, 400, 'text/plain');
+    const result = await runToolContract(gbifCountOccurrences, { geometry: polygon });
+    expect(result.structuredContent?.error).toMatchObject({
+      data: { reason: 'invalid_filter', status: 400 },
+    });
+    expect(JSON.stringify(result)).not.toContain('api.gbif.org');
+  });
+
+  it('withholds a reflected JSON predicate on rejection', async () => {
+    const geometry = `POLYGON((${'1 2,'.repeat(1000)}1 2))`;
+    reply(JSON.stringify({ predicate: { type: 'within', geometry } }), 400, 'application/json');
+    const result = await runToolContract(gbifCountOccurrences, { geometry });
+    expect(result.structuredContent?.error).toMatchObject({
+      data: { reason: 'invalid_filter', status: 400 },
+    });
+    expect(JSON.stringify(result)).not.toContain('POLYGON');
+  });
   it.each(occurrenceCalls)(
     'keeps GBIF’s plain-text filter explanation for $name',
     async ({ run }) => {

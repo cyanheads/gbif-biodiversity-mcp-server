@@ -6,7 +6,7 @@
 import { z } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
-import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { gbifCountOccurrences } from '@/mcp-server/tools/definitions/gbif-count-occurrences.tool.js';
 import { gbifGetOccurrence } from '@/mcp-server/tools/definitions/gbif-get-occurrence.tool.js';
@@ -21,6 +21,7 @@ import {
   ESTABLISHMENT_MEANS_VALUES,
   TYPE_STATUS_VALUES,
 } from '@/services/gbif/types.js';
+import { runToolContract } from '../helpers/tool-contract.js';
 
 const calls = [
   {
@@ -70,14 +71,22 @@ function population() {
   });
 }
 
+it('explains cluster exclusion and how to inspect candidates on each occurrence filter', () => {
+  for (const tool of [gbifSearchOccurrences, gbifCountOccurrences, gbifOccurrenceFacets]) {
+    const guidance = tool.input.shape.isInCluster.description;
+    expect(guidance).toMatch(/false.*every.*representative/i);
+    expect(guidance).toContain('includeRelated');
+  }
+});
+
 describe('country aliases and record-level IUCN scope', () => {
   it('keeps country and IUCN notices when a facet page is clamped and truncated', async () => {
     bodies.push({
-      count: 101,
+      count: 1000,
       facets: [
         {
           field: 'YEAR',
-          counts: Array.from({ length: 101 }, (_, index) => ({
+          counts: Array.from({ length: 1000 }, (_, index) => ({
             name: String(1900 + index),
             count: 1,
           })),
@@ -87,16 +96,16 @@ describe('country aliases and record-level IUCN scope', () => {
     const result = await runToolContract(gbifOccurrenceFacets, {
       country: 'Costa Rica',
       facet: 'YEAR',
-      facetLimit: 101,
+      facetLimit: 1000,
       iucnRedListCategory: 'NE',
     });
     expect(result.structuredContent).toMatchObject({
-      facetLimit: 100,
+      facetLimit: 999,
       truncated: true,
       scope: { country: 'CR', iucnRedListCategory: 'NE' },
     });
-    expect(requests[0]?.searchParams.get('facetLimit')).toBe('101');
-    for (const notice of ['Normalized country to CR', 'synonym can carry NE', 'facetOffset 100']) {
+    expect(requests[0]?.searchParams.get('facetLimit')).toBe('1000');
+    for (const notice of ['Normalized country to CR', 'synonym can carry NE', 'facetOffset 999']) {
       expect(result.structuredContent?.notice).toEqual(expect.stringContaining(notice));
       expect(result.content).toContainEqual({
         type: 'text',
@@ -198,6 +207,97 @@ describe('existing occurrence behavior', () => {
   });
 });
 
+describe('closed occurrence vocabularies', () => {
+  const lists = {
+    mediaType: ['Sound', 'MovingImage'],
+    typeStatus: ['Holotype', 'Isotype'],
+    establishmentMeans: ['introduced', 'native'],
+    license: ['CC0_1_0', 'CC_BY_4_0'],
+    iucnRedListCategory: ['CR', 'EN'],
+  };
+
+  it.each(calls)(
+    '$name preserves scalar scope and accepts a union in each vocabulary',
+    async ({ run }) => {
+      const scalars = {
+        mediaType: 'Sound',
+        typeStatus: 'Holotype',
+        establishmentMeans: 'native',
+        license: 'CC0_1_0',
+        iucnRedListCategory: 'VU',
+      };
+      for (const [args, applied] of [
+        [scalars, scalars],
+        [
+          {
+            ...lists,
+            typeStatus: ['holotype', ' Isotype '],
+            establishmentMeans: [' INTRODUCED ', 'Native'],
+          },
+          lists,
+        ],
+        [{ typeStatus: [' Type '] }, { typeStatus: ['Type'] }],
+      ] as const) {
+        population();
+        const result = await run(args);
+        expect(result.structuredContent?.scope).toEqual({
+          ...applied,
+          occurrenceStatus: 'PRESENT',
+        });
+        const text = result.content
+          .filter((block) => block.type === 'text')
+          .map((block) => block.text)
+          .join('\n');
+        for (const [field, values] of Object.entries(applied)) {
+          expect(requests.at(-1)?.searchParams.getAll(field)).toEqual([values].flat());
+          expect(text).toContain(`"${field}":${JSON.stringify(values)}`);
+        }
+      }
+      expect(requests).toHaveLength(3);
+    },
+  );
+
+  it.each(calls)(
+    '$name rejects the whole list before dispatch on an invalid member',
+    async ({ run }) => {
+      for (const field of Object.keys(lists)) {
+        const empty = await run({ [field]: [] });
+        expect(empty.structuredContent?.error).toMatchObject({
+          data: { reason: 'invalid_arguments' },
+        });
+        expect(JSON.stringify(empty.content)).toContain(field);
+      }
+      for (const [field, values] of [
+        ['mediaType', ['Sound', 'Video']],
+        ['license', ['CC0_1_0', 'BY']],
+        ['iucnRedListCategory', ['CR', 'XX']],
+      ] as const) {
+        const invalid = await run({ [field]: values });
+        expect(invalid.structuredContent?.error).toMatchObject({
+          data: { reason: 'invalid_arguments' },
+        });
+        expect(JSON.stringify(invalid.content)).toContain(field);
+      }
+      for (const [field, values] of [
+        ['typeStatus', ['Holotype', 'Holotipo']],
+        ['establishmentMeans', ['introduced', ' ']],
+      ] as const) {
+        const invalid = await run({ [field]: values });
+        const path = `${field}[1]`;
+        expect(invalid.structuredContent?.error).toMatchObject({
+          message: expect.stringContaining(path),
+          data: { reason: 'invalid_filter' },
+        });
+        expect(invalid.content).toContainEqual({
+          type: 'text',
+          text: expect.stringContaining(`${field}\\[1\\]`),
+        });
+      }
+      expect(requests).toHaveLength(0);
+    },
+  );
+});
+
 describe('complete basis vocabulary (#60)', () => {
   it.each(['FOSSIL_SPECIMEN', 'OBSERVATION', 'UNKNOWN'])(
     'round-trips returned %s without changing status scope',
@@ -272,7 +372,7 @@ describe('exact pagination (#62)', () => {
       expect(result.structuredContent).not.toHaveProperty(key);
     expect(JSON.stringify(result.content)).not.toContain('more may exist');
   });
-  it('requests 101 once at the public cap, exposing 100', async () => {
+  it('requests one lookahead for a page of 100', async () => {
     bodies.push({
       count: 101,
       facets: [
@@ -619,7 +719,7 @@ describe('equivalent population filters (#70)', () => {
     'depth',
   ]) {
     it.each(calls)(`$name rejects blank ${field} with recovery`, async ({ run }) => {
-      for (const blank of ['', ' \n ']) {
+      for (const blank of ['\t', ' \n ']) {
         const result = await run({ [field]: blank });
         expect(result.isError).toBe(true);
         expect(result.structuredContent).toMatchObject({
@@ -678,7 +778,7 @@ describe('integer numeric inputs (#75)', () => {
   const MAX = Number.MAX_SAFE_INTEGER;
   it.each([
     ...[gbifSearchOccurrences, gbifCountOccurrences, gbifOccurrenceFacets].flatMap((tool) => [
-      // #98: one key, or an array of 1–100 keys each held to the same bounds.
+      // One key, or an array of 1–1000 keys each held to the same bounds.
       {
         tool,
         field: 'taxonKey',
@@ -689,7 +789,7 @@ describe('integer numeric inputs (#75)', () => {
               type: 'array',
               items: { type: 'integer', minimum: 0, maximum: MAX },
               minItems: 1,
-              maxItems: 100,
+              maxItems: 1000,
             },
           ],
         },
@@ -744,7 +844,7 @@ describe('integer numeric inputs (#75)', () => {
       );
       for (const { tool, field, cap, extra } of [
         { tool: strictSearch, field: 'limit', cap: 300, extra: {} },
-        { tool: strictFacets, field: 'facetLimit', cap: 100, extra: { facet: 'COUNTRY' } },
+        { tool: strictFacets, field: 'facetLimit', cap: 999, extra: { facet: 'COUNTRY' } },
       ]) {
         expect(tool.input.safeParse({ ...extra, [field]: cap }).success).toBe(true);
         expect(tool.input.safeParse({ ...extra, [field]: cap + 1 }).success).toBe(false);
@@ -755,6 +855,44 @@ describe('integer numeric inputs (#75)', () => {
           maximum: cap,
         });
       }
+    });
+
+    it('refuses oversized label lookups before dispatch but allows codes and bare keys', async () => {
+      vi.stubEnv('GBIF_CLAMP_READ_LIMITS', 'false');
+      vi.resetModules();
+      const { gbifOccurrenceFacets: strictFacets } = await import(
+        '@/mcp-server/tools/definitions/gbif-occurrence-facets.tool.js'
+      );
+      const { initGbifService: init } = await import('@/services/gbif/gbif-service.js');
+      init(
+        { mcpServerName: 'gbif-biodiversity-mcp-server', mcpServerVersion: 'test' } as AppConfig,
+        {} as StorageService,
+        { baseUrl: 'https://api.gbif.org/v1', timeoutMs: 1000 },
+      );
+      const rejected = await runToolContract(strictFacets, {
+        facet: 'DATASET_KEY',
+        facetLimit: 101,
+        includeLabels: true,
+      });
+      expect(rejected.structuredContent?.error).toMatchObject({
+        data: { reason: 'invalid_filter' },
+      });
+      expect(JSON.stringify(rejected.content)).toContain('100');
+      expect(requests).toHaveLength(0);
+      for (const input of [
+        { facet: 'COUNTRY', facetLimit: 500, includeLabels: true },
+        { facet: 'DATASET_KEY', facetLimit: 999, includeLabels: false },
+        { facet: 'GENUS_KEY', facetLimit: 100, includeLabels: true },
+      ]) {
+        bodies.push({ count: 0, facets: [] });
+        const allowed = await runToolContract(strictFacets, input);
+        expect(allowed.structuredContent?.facetLimit).toBe(input.facetLimit);
+      }
+      expect(requests.map((url) => url.searchParams.get('facetLimit'))).toEqual([
+        '501',
+        '1000',
+        '101',
+      ]);
     });
   });
 });
@@ -1149,29 +1287,40 @@ describe('facet bucket labels (#76)', () => {
     expect(result.structuredContent?.notice).not.toContain('carry no label');
   });
 
-  it('looks up the hundred buckets a capped page exposes, and not the lookahead', async () => {
-    const keys = Array.from({ length: 101 }, (_, i) => String(5_000_000 + i));
-    facetBody = {
-      count: 101,
-      facets: [{ field: 'SPECIES_KEY', counts: keys.map((name) => ({ name, count: 1 })) }],
-    };
-    lookups = new Map(
-      keys.map((key) => [`/v1/species/${key}`, () => json({ canonicalName: `Taxon ${key}` })]),
-    );
+  it.each([100, 500])(
+    'looks up only the hundred exposed buckets for a label request of %i',
+    async (facetLimit) => {
+      const keys = Array.from({ length: 101 }, (_, i) => String(5_000_000 + i));
+      facetBody = {
+        count: 101,
+        facets: [{ field: 'SPECIES_KEY', counts: keys.map((name) => ({ name, count: 1 })) }],
+      };
+      lookups = new Map(
+        keys.map((key) => [`/v1/species/${key}`, () => json({ canonicalName: `Taxon ${key}` })]),
+      );
 
-    const result = await runToolContract(gbifOccurrenceFacets, {
-      facet: 'SPECIES_KEY',
-      facetLimit: 100,
-      includeLabels: true,
-    });
+      const result = await runToolContract(gbifOccurrenceFacets, {
+        facet: 'SPECIES_KEY',
+        facetLimit,
+        facetOffset: 10_000,
+        includeLabels: true,
+      });
 
-    expect(result.structuredContent).toMatchObject({ truncated: true, shown: 100, cap: 100 });
-    expect(paths()).toHaveLength(101);
-    expect(paths()).not.toContain(`/v1/species/${keys[100]}`);
-    expect(result.structuredContent?.counts).toEqual(
-      keys.slice(0, 100).map((name) => ({ name, count: 1, label: `Taxon ${name}` })),
-    );
-  });
+      expect(result.structuredContent).toMatchObject({ truncated: true, shown: 100, cap: 100 });
+      expect(result.structuredContent?.facetLimit).toBe(100);
+      for (const surface of [result.structuredContent?.notice, JSON.stringify(result.content)]) {
+        if (facetLimit === 500) expect(surface).toContain('requested 500; applied 100');
+        else expect(surface).not.toContain('requested 100');
+        expect(surface).toContain('facetOffset 10000 and facetLimit 999 without includeLabels');
+        expect(surface).toContain('first 100 values overlap');
+      }
+      expect(paths()).toHaveLength(101);
+      expect(paths()).not.toContain(`/v1/species/${keys[100]}`);
+      expect(result.structuredContent?.counts).toEqual(
+        keys.slice(0, 100).map((name) => ({ name, count: 1, label: `Taxon ${name}` })),
+      );
+    },
+  );
 
   /** The framework repairs "true" and drops null before parsing, so neither is here. */
   it.each([1, 'yes', { on: true }])(
@@ -2201,7 +2350,10 @@ describe('publisher, geospatial issue, type status, establishment means, and lic
         .properties;
       expect(advertised.typeStatus).not.toHaveProperty('enum');
       expect(advertised.establishmentMeans).not.toHaveProperty('enum');
-      expect(advertised.license).toMatchObject({ enum: ['CC0_1_0', 'CC_BY_4_0', 'CC_BY_NC_4_0'] });
+      const codes = ['CC0_1_0', 'CC_BY_4_0', 'CC_BY_NC_4_0'];
+      expect(advertised.license).toMatchObject({
+        anyOf: [{ enum: codes }, { type: 'array', minItems: 1, items: { enum: codes } }],
+      });
     },
   );
   it('describes the overlap of the concept facets and names PUBLISHING_ORG labels', () => {
@@ -2348,6 +2500,45 @@ describe('row values passed back to the occurrence filters (#87)', () => {
  * `country=ES&country=PT`; `country=ES&country=pt` counts 1,348.
  */
 describe('several values in one filter (#98)', () => {
+  it.each(calls)(
+    '$name sends and echoes the entire taxon union once',
+    async ({ run, controls, name }) => {
+      for (const size of [101, 1000]) {
+        const taxonKey = Array.from({ length: size }, (_, i) => 2435000 + i);
+        for (const scope of [
+          { taxonKey, occurrenceStatus: 'ANY' },
+          {
+            checklistTaxonKey: taxonKey.map(String),
+            checklistKey: COL_XR_CHECKLIST_KEY,
+            occurrenceStatus: 'ANY',
+          },
+        ]) {
+          bodies.push({ count: 0, results: [], facets: [] });
+          const result = await run({ ...scope, ...controls });
+          expect(result.isError).not.toBe(true);
+          expect(result.structuredContent?.scope).toEqual(scope);
+          expect(result.content).toContainEqual({
+            type: 'text',
+            text: expect.stringContaining(`**scope:** ${JSON.stringify(scope)}`),
+          });
+          if (size === 101) {
+            expect(requests.at(-1)?.searchParams.getAll('taxonKey')).toEqual(taxonKey.map(String));
+            expect(requests.at(-1)?.searchParams.has('occurrenceStatus')).toBe(false);
+          } else {
+            expect(requests.at(-1)?.pathname).toBe('/v1/occurrence/search/predicate');
+            const init = vi.mocked(fetch).mock.calls.at(-1)?.[1];
+            expect(init?.method).toBe('POST');
+            const body = JSON.parse(String(init?.body));
+            expect(JSON.stringify(body)).not.toContain('OCCURRENCE_STATUS');
+            expect(JSON.stringify(body)).toContain(JSON.stringify(taxonKey.map(String)));
+            if (name === 'facets') expect(body).toMatchObject({ facetLimit: 3, facetOffset: 1 });
+          }
+        }
+      }
+      expect(requests).toHaveLength(4);
+    },
+  );
+
   /** Each tool's request for the same filters, with its controls, as GBIF receives it. */
   const wire = {
     search: (filters: string) => `?${filters}&limit=3&offset=2`,
@@ -2420,7 +2611,7 @@ describe('several values in one filter (#98)', () => {
   it.each(calls)(
     '$name rejects an empty array, a bad member, or too many keys before any request',
     async ({ run }) => {
-      const keys = Array.from({ length: 101 }, (_, i) => 2435000 + i);
+      const keys = Array.from({ length: 1001 }, (_, i) => 2435000 + i);
       for (const [args, reason, field, phrase] of [
         [{ country: [] }, 'invalid_arguments', 'country', 'country'],
         [{ country: ['ES', 'UK'] }, 'invalid_filter', 'country', 'country[1]'],
@@ -2431,6 +2622,12 @@ describe('several values in one filter (#98)', () => {
           'basisOfRecord',
         ],
         [{ taxonKey: keys }, 'invalid_arguments', 'taxonKey', 'taxonKey'],
+        [
+          { checklistTaxonKey: keys.map(String), checklistKey: COL_XR_CHECKLIST_KEY },
+          'invalid_arguments',
+          'checklistTaxonKey',
+          'checklistTaxonKey',
+        ],
         [
           { checklistTaxonKey: ['3WSJV', ' '], checklistKey: COL_XR_CHECKLIST_KEY },
           'invalid_filter',

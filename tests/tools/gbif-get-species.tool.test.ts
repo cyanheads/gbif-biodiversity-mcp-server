@@ -4,10 +4,11 @@
  */
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { gbifGetSpecies } from '@/mcp-server/tools/definitions/gbif-get-species.tool.js';
 import { gbifSearchSpecies } from '@/mcp-server/tools/definitions/gbif-search-species.tool.js';
+import { firstText, runToolContract } from '../helpers/tool-contract.js';
 import { listedInputSchema as listedWorkerInputSchema } from '../helpers/worker-request.js';
 
 vi.mock('@/services/gbif/gbif-service.js', () => ({
@@ -212,7 +213,7 @@ describe('gbifGetSpecies', () => {
       numOccurrences: 5000000,
     };
     const blocks = gbifGetSpecies.format!(output);
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     expect(text).toContain('5231190');
     expect(text).toContain('Parus major');
     expect(text).toContain('Great Tit');
@@ -221,7 +222,7 @@ describe('gbifGetSpecies', () => {
 
   it('formats sparse output without invented facts', () => {
     const blocks = gbifGetSpecies.format!({ key: 123 });
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     expect(text).toContain('123');
     expect(text).not.toContain('undefined');
     expect(text).not.toContain('null');
@@ -242,7 +243,7 @@ describe('gbifGetSpecies', () => {
       order: 'Carnivora',
       orderKey: 732,
     });
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     expect(text).toContain('Class key: 359');
     expect(text).toContain('Kingdom: Animalia (1)');
     expect(text).toContain('Order: Carnivora (732)');
@@ -260,7 +261,7 @@ describe('gbifGetSpecies', () => {
       genusKey: 2435098,
       speciesKey: 5219404,
     });
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     for (const part of [
       'Kingdom key: 1',
       'Phylum key: 44',
@@ -292,7 +293,7 @@ describe('gbifGetSpecies', () => {
     const ctx = createMockContext({ errors: gbifGetSpecies.errors });
     const input = gbifGetSpecies.input.parse({ taxonKey: 999999999999 });
 
-    const err = await gbifGetSpecies.handler(input, ctx).catch((e: unknown) => e);
+    const err = await Promise.resolve(gbifGetSpecies.handler(input, ctx)).catch((e: unknown) => e);
     expect(err).toMatchObject({ data: { reason: 'invalid_filter' } });
     // An integer past the 32-bit range still passes the schema and reaches GBIF (#75).
     expect(mockGetSpecies).toHaveBeenCalledWith(999999999999, ctx);
@@ -327,6 +328,24 @@ describe('gbifGetSpecies', () => {
     expect(mockGetSpecies).not.toHaveBeenCalled();
   });
 
+  it.each([
+    [10, '2016-04-13T15:53:47.951+00:00', 12352],
+    [24, '2021-03-03T06:31:19.090+00:00', 620],
+  ] as const)(
+    'marks usage %i as historical without rewriting its status or counts',
+    async (key, deleted, numDescendants) => {
+      const usage = { key, nubKey: key, taxonomicStatus: 'ACCEPTED', numDescendants, deleted };
+      mockGetSpecies.mockResolvedValue(usage);
+      const result = await runToolContract(gbifGetSpecies, { taxonKey: key });
+      expect(result.structuredContent).toMatchObject(usage);
+      expect(firstText(result.content)).toContain(deleted);
+      for (const value of ['historical', 'gbif_match_species', 'count']) {
+        expect(result.structuredContent?.notice).toContain(value);
+        expect(textOf(result.content)).toContain(value);
+      }
+    },
+  );
+
   /** #80 — key 0 answered not_found though GBIF serves the record. */
   it('returns the incertae sedis record for taxonKey 0 on both surfaces', async () => {
     mockGetSpecies.mockResolvedValue(INCERTAE_SEDIS);
@@ -348,6 +367,9 @@ describe('gbifGetSpecies', () => {
     expect(result.structuredContent).toMatchObject({ nubKey: 0 });
     expect(text).toContain('**Backbone key:** 0');
     expect(text).toContain('Kingdom: incertae sedis (0)');
+    expect(result.structuredContent?.notice).toBeUndefined();
+    expect(result.structuredContent?.deleted).toBeUndefined();
+    expect(text).not.toMatch(/deleted|historical/i);
   });
 
   it.each(['kingdom', 'phylum', 'class', 'order', 'family', 'genus', 'species'] as const)(
@@ -358,7 +380,7 @@ describe('gbifGetSpecies', () => {
         [rank]: 'Xname',
         [`${rank}Key`]: 0,
       } as never);
-      const text = blocks[0].type === 'text' ? blocks[0].text : '';
+      const text = firstText(blocks);
       expect(text).toContain('Xname (0)');
     },
   );
@@ -366,7 +388,7 @@ describe('gbifGetSpecies', () => {
   /** Characterization — an absent key still renders no parenthetical. */
   it('renders no parenthetical when the rank key is absent', () => {
     const blocks = gbifGetSpecies.format!({ key: 9, kingdom: 'Animalia' });
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     expect(text).toContain('Kingdom: Animalia');
     expect(text).not.toContain('Animalia (');
   });
@@ -453,12 +475,15 @@ describe('gbifGetSpecies', () => {
       expect(text).toContain('**Taxon usage key:** 206094766');
     });
 
-    it('describes the identity keys as gbif_search_species does, and no usage key as backbone', () => {
+    it('keeps search identity descriptions and qualifies nubKey for deleted usages', () => {
       const { shape } = gbifGetSpecies.output;
       const searchRow = gbifSearchSpecies.output.shape.taxa.element.shape;
-      for (const field of ['key', 'datasetKey', 'nubKey'] as const) {
+      for (const field of ['key', 'datasetKey'] as const) {
         expect(shape[field].description, field).toBe(searchRow[field].description);
       }
+      expect(shape.nubKey.description).toBe(
+        `${searchRow.nubKey.description} For a deleted usage, resolve the name again even if nubKey is present.`,
+      );
       for (const field of [
         'kingdomKey',
         'phylumKey',
@@ -486,9 +511,9 @@ describe('gbifGetSpecies', () => {
 
       mockGetSpecies.mockResolvedValue({ key: undefined });
       const ctx = createMockContext({ errors: gbifGetSpecies.errors });
-      const err = await gbifGetSpecies
-        .handler(gbifGetSpecies.input.parse({ taxonKey: 2147483647 }), ctx)
-        .catch((e: unknown) => e);
+      const err = await Promise.resolve(
+        gbifGetSpecies.handler(gbifGetSpecies.input.parse({ taxonKey: 2147483647 }), ctx),
+      ).catch((e: unknown) => e);
       expect(err).toMatchObject({ data: { reason: 'not_found' } });
       expect((err as Error).message).toContain('2147483647');
       expect((err as Error).message).not.toMatch(/backbone/i);

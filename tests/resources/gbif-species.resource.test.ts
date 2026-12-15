@@ -8,6 +8,7 @@ import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { gbifSpeciesResource } from '@/mcp-server/resources/definitions/gbif-species.resource.js';
 import { gbifSearchSpecies } from '@/mcp-server/tools/definitions/gbif-search-species.tool.js';
+import { required } from '../helpers/tool-contract.js';
 import { callWorker } from '../helpers/worker-request.js';
 
 vi.mock('@/services/gbif/gbif-service.js', () => ({
@@ -44,15 +45,25 @@ describe('gbifSpeciesResource', () => {
       mockGetSpecies.mockResolvedValue({ key: 5219404, canonicalName: 'Panthera leo' });
       const body = await readSpecies(segment);
       expect(body.error).toBeUndefined();
-      expect(body.result?.contents[0].uri).toBe(`gbif://species/${segment}`);
-      expect(body.result?.contents[0].mimeType).toBe('application/json');
-      expect(JSON.parse(body.result!.contents[0].text)).toMatchObject({
+      expect(required(body.result?.contents[0]).uri).toBe(`gbif://species/${segment}`);
+      expect(required(body.result?.contents[0]).mimeType).toBe('application/json');
+      expect(JSON.parse(required(body.result!.contents[0]).text)).toMatchObject({
         key: 5219404,
         canonicalName: 'Panthera leo',
       });
       expect(mockGetSpecies).toHaveBeenCalledWith(5219404, expect.anything());
     },
   );
+
+  it.each([
+    [10, '2016-04-13T15:53:47.951+00:00'],
+    [24, '2021-03-03T06:31:19.090+00:00'],
+  ] as const)('returns the original deletion timestamp for usage %i', async (key, deleted) => {
+    const usage = { key, nubKey: key, deleted, taxonomicStatus: 'ACCEPTED' };
+    mockGetSpecies.mockResolvedValue(usage);
+    const body = await readSpecies(String(key));
+    expect(JSON.parse(required(body.result?.contents[0]).text)).toEqual(usage);
+  });
 
   it('returns species record for valid taxon key', async () => {
     mockGetSpecies.mockResolvedValue({
@@ -73,7 +84,7 @@ describe('gbifSpeciesResource', () => {
     });
 
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifSpeciesResource.errors });
-    const params = gbifSpeciesResource.params.parse({ taxonKey: '5231190' });
+    const params = required(gbifSpeciesResource.params).parse({ taxonKey: '5231190' });
     const result = await gbifSpeciesResource.handler(params, ctx);
 
     expect(result.key).toBe(5231190);
@@ -92,7 +103,7 @@ describe('gbifSpeciesResource', () => {
       mockGetSpecies.mockResolvedValue({ key: 5219404, canonicalName: 'Panthera leo' });
       const body = await readSpecies(segment);
       expect(body.error).toBeUndefined();
-      expect(JSON.parse(body.result!.contents[0].text)).toEqual({
+      expect(JSON.parse(required(body.result!.contents[0]).text)).toEqual({
         key: 5219404,
         canonicalName: 'Panthera leo',
       });
@@ -121,15 +132,15 @@ describe('gbifSpeciesResource', () => {
         // Warm each exact shape so regex tier transitions are outside the measured span.
         mockGetSpecies.mockResolvedValue({ key: 5219404 });
         for (let i = 0; i < 32; i++)
-          await gbifSpeciesResource
-            .handler({ taxonKey: segment }, ctx)
-            .catch((error: unknown) => error);
+          await Promise.resolve(gbifSpeciesResource.handler({ taxonKey: segment }, ctx)).catch(
+            (error: unknown) => error,
+          );
         vi.clearAllMocks();
         const start = process.threadCpuUsage();
         for (let i = 0; i < 8; i++) {
-          const result = await gbifSpeciesResource
-            .handler({ taxonKey: segment }, ctx)
-            .catch((error: unknown) => error);
+          const result = await Promise.resolve(
+            gbifSpeciesResource.handler({ taxonKey: segment }, ctx),
+          ).catch((error: unknown) => error);
           if (shape === 'trailing-break') expect(result).toMatchObject({ key: 5219404 });
           else expect(result).toMatchObject({ data: { reason: 'invalid_filter' } });
         }
@@ -139,7 +150,7 @@ describe('gbifSpeciesResource', () => {
         measurements.push(cpuUs);
         vi.clearAllMocks();
       }
-      expect(measurements.at(-1)! / Math.max(measurements[0], 1)).toBeLessThan(256);
+      expect(measurements.at(-1)! / Math.max(required(measurements[0]), 1)).toBeLessThan(256);
     }
   });
 
@@ -196,12 +207,13 @@ describe('gbifSpeciesResource', () => {
     });
     const body = await readSpecies(segment);
     expect(body.error).toBeUndefined();
-    expect(JSON.parse(body.result!.contents[0].text)).toMatchObject({
+    expect(JSON.parse(required(body.result!.contents[0]).text)).toMatchObject({
       key: 0,
       canonicalName: 'incertae sedis',
       rank: 'KINGDOM',
     });
     expect(mockGetSpecies).toHaveBeenCalledWith(Number(segment), expect.anything());
+    expect(JSON.parse(required(body.result?.contents[0]).text)).not.toHaveProperty('deleted');
   });
 
   it.each(['-2147483648', '2147483647', '-1', '999999999'])(
@@ -235,7 +247,7 @@ describe('gbifSpeciesResource', () => {
     });
 
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifSpeciesResource.errors });
-    const params = gbifSpeciesResource.params.parse({ taxonKey: '2436436' });
+    const params = required(gbifSpeciesResource.params).parse({ taxonKey: '2436436' });
     const result = await gbifSpeciesResource.handler(params, ctx);
 
     expect(result.class).toBe('Mammalia');
@@ -243,9 +255,11 @@ describe('gbifSpeciesResource', () => {
 
   it('rejects a non-numeric taxon key as invalid_filter without issuing a request', async () => {
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifSpeciesResource.errors });
-    const params = gbifSpeciesResource.params.parse({ taxonKey: 'not-a-number' });
+    const params = required(gbifSpeciesResource.params).parse({ taxonKey: 'not-a-number' });
 
-    const err = await gbifSpeciesResource.handler(params, ctx).catch((e: unknown) => e);
+    const err = await Promise.resolve(gbifSpeciesResource.handler(params, ctx)).catch(
+      (e: unknown) => e,
+    );
 
     expect(err).toMatchObject({
       code: JsonRpcErrorCode.InvalidParams,
@@ -259,7 +273,7 @@ describe('gbifSpeciesResource', () => {
     mockGetSpecies.mockResolvedValue({ key: undefined });
 
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifSpeciesResource.errors });
-    const params = gbifSpeciesResource.params.parse({ taxonKey: '9999999' });
+    const params = required(gbifSpeciesResource.params).parse({ taxonKey: '9999999' });
 
     await expect(gbifSpeciesResource.handler(params, ctx)).rejects.toMatchObject({
       data: { reason: 'not_found' },
@@ -277,9 +291,11 @@ describe('gbifSpeciesResource', () => {
     );
 
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifSpeciesResource.errors });
-    const params = gbifSpeciesResource.params.parse({ taxonKey: '999999999' });
+    const params = required(gbifSpeciesResource.params).parse({ taxonKey: '999999999' });
 
-    const err = await gbifSpeciesResource.handler(params, ctx).catch((e: unknown) => e);
+    const err = await Promise.resolve(gbifSpeciesResource.handler(params, ctx)).catch(
+      (e: unknown) => e,
+    );
     expect(err).toMatchObject({ data: { reason: 'not_found' } });
     expect((err as McpError).message).toMatch(/Taxon key 999999999 not found in GBIF/);
     expect((err as McpError).message).not.toMatch(/backbone/i);
@@ -292,7 +308,7 @@ describe('gbifSpeciesResource', () => {
     mockGetSpecies.mockRejectedValue(upstream);
 
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifSpeciesResource.errors });
-    const params = gbifSpeciesResource.params.parse({ taxonKey: '5231190' });
+    const params = required(gbifSpeciesResource.params).parse({ taxonKey: '5231190' });
 
     await expect(gbifSpeciesResource.handler(params, ctx)).rejects.toBe(upstream);
   });
@@ -301,7 +317,7 @@ describe('gbifSpeciesResource', () => {
     mockGetSpecies.mockResolvedValue({ key: 200, extinct: true });
 
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifSpeciesResource.errors });
-    const params = gbifSpeciesResource.params.parse({ taxonKey: '200' });
+    const params = required(gbifSpeciesResource.params).parse({ taxonKey: '200' });
     const result = await gbifSpeciesResource.handler(params, ctx);
 
     expect(result.extinct).toBe(true);
@@ -311,7 +327,7 @@ describe('gbifSpeciesResource', () => {
     mockGetSpecies.mockResolvedValue({ key: 300 });
 
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifSpeciesResource.errors });
-    const params = gbifSpeciesResource.params.parse({ taxonKey: '300' });
+    const params = required(gbifSpeciesResource.params).parse({ taxonKey: '300' });
     const result = await gbifSpeciesResource.handler(params, ctx);
 
     expect(result.extinct).toBeUndefined();
@@ -326,7 +342,7 @@ describe('gbifSpeciesResource', () => {
     });
 
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifSpeciesResource.errors });
-    const params = gbifSpeciesResource.params.parse({ taxonKey: '400' });
+    const params = required(gbifSpeciesResource.params).parse({ taxonKey: '400' });
     const result = await gbifSpeciesResource.handler(params, ctx);
 
     expect(result.acceptedKey).toBe(5231190);
@@ -337,7 +353,7 @@ describe('gbifSpeciesResource', () => {
     mockGetSpecies.mockResolvedValue({ key: 500 });
 
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifSpeciesResource.errors });
-    const params = gbifSpeciesResource.params.parse({ taxonKey: '500' });
+    const params = required(gbifSpeciesResource.params).parse({ taxonKey: '500' });
     const result = await gbifSpeciesResource.handler(params, ctx);
 
     expect(result.key).toBe(500);
@@ -349,14 +365,16 @@ describe('gbifSpeciesResource', () => {
   // Security: injection via taxonKey path param
   it('rejects path traversal attempts in taxonKey', async () => {
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifSpeciesResource.errors });
-    const params = gbifSpeciesResource.params.parse({ taxonKey: '../../../etc/passwd' });
+    const params = required(gbifSpeciesResource.params).parse({ taxonKey: '../../../etc/passwd' });
 
     await expect(gbifSpeciesResource.handler(params, ctx)).rejects.toThrow(/Invalid taxon key/);
   });
 
   it('rejects taxonKey with injected script tags', async () => {
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifSpeciesResource.errors });
-    const params = gbifSpeciesResource.params.parse({ taxonKey: '<script>alert(1)</script>' });
+    const params = required(gbifSpeciesResource.params).parse({
+      taxonKey: '<script>alert(1)</script>',
+    });
 
     await expect(gbifSpeciesResource.handler(params, ctx)).rejects.toThrow(/Invalid taxon key/);
   });
@@ -365,7 +383,7 @@ describe('gbifSpeciesResource', () => {
     mockGetSpecies.mockResolvedValue({ key: 5231190 });
 
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifSpeciesResource.errors });
-    const params = gbifSpeciesResource.params.parse({ taxonKey: '5231190' });
+    const params = required(gbifSpeciesResource.params).parse({ taxonKey: '5231190' });
     await gbifSpeciesResource.handler(params, ctx);
 
     expect(mockGetSpecies).toHaveBeenCalledWith(5231190, ctx);
@@ -388,7 +406,7 @@ describe('gbifSpeciesResource', () => {
       });
       const body = await readSpecies('152543218');
       expect(body.error).toBeUndefined();
-      expect(JSON.parse(body.result!.contents[0].text)).toMatchObject({
+      expect(JSON.parse(required(body.result!.contents[0]).text)).toMatchObject({
         key: 152543218,
         nubKey: 2498252,
         datasetKey: CHECKLIST,
@@ -402,17 +420,20 @@ describe('gbifSpeciesResource', () => {
         canonicalName: 'Septoria galinsogae',
       });
       const body = await readSpecies('206094766');
-      const record = JSON.parse(body.result!.contents[0].text);
+      const record = JSON.parse(required(body.result!.contents[0]).text);
       expect(record).toMatchObject({ datasetKey: '2c38cf8a-f981-4dfb-bc9d-dd2b6fc792ed' });
       expect(record).not.toHaveProperty('nubKey');
     });
 
-    it('describes the identity keys as gbif_search_species does, and no usage key as backbone', () => {
+    it('keeps search identity descriptions and qualifies nubKey for deleted usages', () => {
       const { shape } = gbifSpeciesResource.output!;
       const searchRow = gbifSearchSpecies.output.shape.taxa.element.shape;
-      for (const field of ['key', 'datasetKey', 'nubKey'] as const) {
+      for (const field of ['key', 'datasetKey'] as const) {
         expect(shape[field].description, field).toBe(searchRow[field].description);
       }
+      expect(shape.nubKey.description).toBe(
+        `${searchRow.nubKey.description} For a deleted usage, resolve the name again even if nubKey is present.`,
+      );
       for (const field of ['acceptedKey', 'numDescendants'] as const) {
         expect(shape[field].description, field).not.toMatch(/backbone/i);
       }
@@ -438,9 +459,11 @@ describe('gbifSpeciesResource', () => {
     );
 
     const ctx = createMockContext({ tenantId: 'test-tenant', errors: gbifSpeciesResource.errors });
-    const params = gbifSpeciesResource.params.parse({ taxonKey: '5231190' });
+    const params = required(gbifSpeciesResource.params).parse({ taxonKey: '5231190' });
 
-    const err = await gbifSpeciesResource.handler(params, ctx).catch((e: unknown) => e);
+    const err = await Promise.resolve(gbifSpeciesResource.handler(params, ctx)).catch(
+      (e: unknown) => e,
+    );
     expect(err).toMatchObject({ data: { reason: 'invalid_filter' } });
     expect(mockGetSpecies).toHaveBeenCalledWith(5231190, ctx);
 

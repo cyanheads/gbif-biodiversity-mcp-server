@@ -4,12 +4,13 @@
  */
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
-import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { gbifDatasetResource } from '@/mcp-server/resources/definitions/gbif-dataset.resource.js';
 import { gbifGetDataset } from '@/mcp-server/tools/definitions/gbif-get-dataset.tool.js';
 import { gbifSearchDatasets } from '@/mcp-server/tools/definitions/gbif-search-datasets.tool.js';
 import { initGbifService } from '@/services/gbif/gbif-service.js';
+import { required, runToolContract } from '../helpers/tool-contract.js';
 
 const key = '1d743188-1e65-4d99-a814-fa3fd51f1490';
 function fixture(temporalCoverages: unknown[]) {
@@ -29,6 +30,39 @@ function fixture(temporalCoverages: unknown[]) {
 }
 afterEach(() => vi.unstubAllGlobals());
 describe('dataset metadata contract', () => {
+  it.each([
+    {
+      key: 'b2adf6de-957a-4ae2-97ca-3ddff537d2e9',
+      duplicateOfDatasetKey: '04167aa4-4148-4691-a264-031922765fc1',
+      pubDate: '2025-11-17T00:00:00.000+00:00',
+      modified: '2025-11-17T19:53:44.689+00:00',
+      version: '1.6',
+    },
+    {
+      key: '04167aa4-4148-4691-a264-031922765fc1',
+      duplicateOfDatasetKey: 'b2adf6de-957a-4ae2-97ca-3ddff537d2e9',
+      pubDate: '2021-07-16T00:00:00.000+00:00',
+      modified: '2025-11-17T17:26:18.693+00:00',
+    },
+  ])('preserves reciprocal registry links and independent dates for $key', async (entry) => {
+    fixture([]);
+    vi.stubGlobal('fetch', async () => Response.json({ ...entry, numRecords: 18360 }));
+    const input = { datasetKey: entry.key };
+    const tool = await runToolContract(gbifGetDataset, input);
+    const resource = required(gbifDatasetResource.output).parse(
+      await gbifDatasetResource.handler(
+        input,
+        createMockContext({ errors: gbifDatasetResource.errors }),
+      ),
+    );
+    for (const output of [tool.structuredContent, resource]) {
+      expect(JSON.parse(JSON.stringify(output))).toEqual({ ...entry, recordCount: 18360 });
+    }
+    const text = JSON.stringify(tool.content);
+    for (const value of Object.values(entry)) expect(text).toContain(value);
+    if (!('version' in entry)) expect(text).not.toContain('**Version:**');
+  });
+
   it('retains metadata, count degradation and contact truncation together', async () => {
     fixture([]);
     vi.stubGlobal(
@@ -48,8 +82,11 @@ describe('dataset metadata contract', () => {
       ),
     );
     const tool = await runToolContract(gbifGetDataset, { datasetKey: key, contactLimit: 0 });
-    const resource = gbifDatasetResource.output.parse(
-      await gbifDatasetResource.handler({ datasetKey: key }, createMockContext()),
+    const resource = required(gbifDatasetResource.output).parse(
+      await gbifDatasetResource.handler(
+        { datasetKey: key },
+        createMockContext({ errors: gbifDatasetResource.errors }),
+      ),
     );
     expect(tool.structuredContent).toMatchObject({
       title: 'Dataset',
@@ -90,8 +127,11 @@ describe('dataset metadata contract', () => {
     expect(JSON.stringify(tool.content)).toContain(
       'supplementary indexed occurrence count is unavailable',
     );
-    const resource = gbifDatasetResource.output.parse(
-      await gbifDatasetResource.handler({ datasetKey: key }, createMockContext()),
+    const resource = required(gbifDatasetResource.output).parse(
+      await gbifDatasetResource.handler(
+        { datasetKey: key },
+        createMockContext({ errors: gbifDatasetResource.errors }),
+      ),
     );
     expect(resource).toMatchObject({
       title: 'Dataset',
@@ -170,8 +210,11 @@ describe('dataset metadata contract', () => {
   it('omits the publishing organization key on every surface when GBIF does', async () => {
     fixture([]);
     const tool = await runToolContract(gbifGetDataset, { datasetKey: key });
-    const resource = gbifDatasetResource.output.parse(
-      await gbifDatasetResource.handler({ datasetKey: key }, createMockContext()),
+    const resource = required(gbifDatasetResource.output).parse(
+      await gbifDatasetResource.handler(
+        { datasetKey: key },
+        createMockContext({ errors: gbifDatasetResource.errors }),
+      ),
     );
     expect(tool.isError).not.toBe(true);
     expect(tool.structuredContent?.publishingOrganizationKey).toBeUndefined();
@@ -253,8 +296,11 @@ describe('dataset metadata contract', () => {
       const tool = await runToolContract(gbifGetDataset, { datasetKey });
       const resource = JSON.parse(
         JSON.stringify(
-          gbifDatasetResource.output.parse(
-            await gbifDatasetResource.handler({ datasetKey }, createMockContext()),
+          required(gbifDatasetResource.output).parse(
+            await gbifDatasetResource.handler(
+              { datasetKey },
+              createMockContext({ errors: gbifDatasetResource.errors }),
+            ),
           ),
         ),
       ) as Record<string, unknown>;
@@ -287,8 +333,11 @@ describe('dataset metadata contract', () => {
   it('preserves legacy partial ranges on both surfaces', async () => {
     fixture([{ start: '1975' }]);
     const tool = await runToolContract(gbifGetDataset, { datasetKey: key });
-    const resource = gbifDatasetResource.output.parse(
-      await gbifDatasetResource.handler({ datasetKey: key }, createMockContext()),
+    const resource = required(gbifDatasetResource.output).parse(
+      await gbifDatasetResource.handler(
+        { datasetKey: key },
+        createMockContext({ errors: gbifDatasetResource.errors }),
+      ),
     );
     expect(tool.structuredContent).toMatchObject({
       recordCount: 0,
@@ -304,8 +353,11 @@ describe('dataset metadata contract', () => {
     ];
     fixture([...coverage, { '@type': 'future', date: '2002' }, {}]);
     const tool = await runToolContract(gbifGetDataset, { datasetKey: key });
-    const resource = gbifDatasetResource.output.parse(
-      await gbifDatasetResource.handler({ datasetKey: key }, createMockContext()),
+    const resource = required(gbifDatasetResource.output).parse(
+      await gbifDatasetResource.handler(
+        { datasetKey: key },
+        createMockContext({ errors: gbifDatasetResource.errors }),
+      ),
     );
     expect(tool.structuredContent).toMatchObject({
       temporalCoverages: coverage,

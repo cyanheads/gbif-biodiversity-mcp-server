@@ -21,7 +21,7 @@ import {
 export const gbifGetDataset = tool('gbif_get_dataset', {
   title: 'Get Dataset',
   description:
-    "Fetch full dataset metadata by UUID key — title, description, citation text, contacts, license, DOI, record count, numConstituents (sub-datasets), temporal coverage, geographic coverage with its bounding boxes, the deletion timestamp of a dataset GBIF no longer publishes, and the publishing organization key, which gbif_search_datasets takes as publishingOrg. Use after gbif_search_datasets or when an occurrence record's datasetKey needs provenance detail. Contacts are capped by contactLimit (default 10); contactsTotal and contactsReturned report the full count.",
+    "Fetch full dataset metadata by UUID key — title, description, version, publication date, registry modification date, possible duplicate (duplicateOfDatasetKey), citation text, contacts, license, DOI, record count, numConstituents (sub-datasets), temporal coverage, geographic coverage with its bounding boxes, the deletion timestamp of a dataset GBIF no longer publishes, and the publishing organization key, which gbif_search_datasets takes as publishingOrg. Use after gbif_search_datasets or when an occurrence record's datasetKey needs provenance detail. Contacts are capped by contactLimit (default 10); contactsTotal and contactsReturned report the full count.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     datasetKey: z
@@ -36,6 +36,18 @@ export const gbifGetDataset = tool('gbif_get_dataset', {
   output: z.object({
     key: z.string().optional().describe('Dataset UUID.'),
     title: z.string().optional().describe('Dataset title.'),
+    duplicateOfDatasetKey: z
+      .string()
+      .optional()
+      .describe(
+        'UUID of a dataset GBIF links as a possible duplicate. The records may overlap. Do not sum the counts. Links can be reciprocal and do not establish which copy supersedes the other.',
+      ),
+    version: z.string().optional().describe('Dataset version as GBIF reports it.'),
+    pubDate: z.string().optional().describe('Dataset publication date.'),
+    modified: z
+      .string()
+      .optional()
+      .describe('Last change to the GBIF registry entry. The data itself may be unchanged.'),
     deleted: z
       .string()
       .optional()
@@ -286,6 +298,10 @@ export const gbifGetDataset = tool('gbif_get_dataset', {
     return {
       key: raw.key,
       title: raw.title,
+      duplicateOfDatasetKey: raw.duplicateOfDatasetKey ?? undefined,
+      version: raw.version ?? undefined,
+      pubDate: raw.pubDate ?? undefined,
+      modified: raw.modified ?? undefined,
       deleted: raw.deleted,
       type: raw.type,
       description: raw.description ? stripHtml(raw.description) : undefined,
@@ -332,11 +348,19 @@ export const gbifGetDataset = tool('gbif_get_dataset', {
     };
     const lines: string[] = [];
     lines.push(`## ${result.title ?? 'Dataset'}`);
+    if (result.duplicateOfDatasetKey != null)
+      lines.push(
+        `**Possible duplicate of ${escapeMarkdownText(result.duplicateOfDatasetKey)}.** Records may overlap. Do not sum the counts. The link alone cannot establish which copy supersedes the other.`,
+      );
     if (result.deleted)
       lines.push(
         `**Deleted:** ${result.deleted} — no longer published or searchable; GBIF indexes none of its occurrences.`,
       );
     if (result.key) lines.push(`**Key:** ${result.key}`);
+    if (result.version != null) lines.push(`**Version:** ${escapeMarkdownText(result.version)}`);
+    if (result.pubDate != null) lines.push(`**Published:** ${escapeMarkdownText(result.pubDate)}`);
+    if (result.modified != null)
+      lines.push(`**Registry entry modified:** ${escapeMarkdownText(result.modified)}`);
     if (result.type) lines.push(`**Type:** ${result.type}`);
     if (result.license) lines.push(`**License:** ${result.license}`);
     if (result.doi) lines.push(`**DOI:** ${result.doi}`);

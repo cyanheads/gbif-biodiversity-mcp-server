@@ -4,9 +4,10 @@
  */
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { gbifSearchOccurrences } from '@/mcp-server/tools/definitions/gbif-search-occurrences.tool.js';
+import { firstText, required, runToolContract } from '../helpers/tool-contract.js';
 
 vi.mock('@/services/gbif/gbif-service.js', () => ({
   getGbifService: vi.fn(),
@@ -64,7 +65,7 @@ describe('gbifSearchOccurrences', () => {
     const result = await gbifSearchOccurrences.handler(input, ctx);
 
     expect(result.occurrences).toHaveLength(1);
-    const occ = result.occurrences[0];
+    const occ = required(result.occurrences[0]);
     expect(occ.key).toBe(1000000001);
     expect(occ.taxonKey).toBe(5231190);
     expect(occ.rank).toBe('SPECIES'); // normalized from taxonRank
@@ -93,7 +94,7 @@ describe('gbifSearchOccurrences', () => {
     const input = gbifSearchOccurrences.input.parse({});
     const result = await gbifSearchOccurrences.handler(input, ctx);
 
-    expect(result.occurrences[0].rank).toBe('GENUS');
+    expect(required(result.occurrences[0]).rank).toBe('GENUS');
   });
 
   it('enriches with notice on empty results', async () => {
@@ -162,7 +163,9 @@ describe('gbifSearchOccurrences', () => {
     const ctx = createMockContext({ errors: gbifSearchOccurrences.errors });
     const input = gbifSearchOccurrences.input.parse({ offset: 99702, limit: 300 });
 
-    const err = await gbifSearchOccurrences.handler(input, ctx).catch((e: unknown) => e);
+    const err = await Promise.resolve(gbifSearchOccurrences.handler(input, ctx)).catch(
+      (e: unknown) => e,
+    );
 
     expect(err).toMatchObject({ data: { reason: 'pagination_cap_exceeded' } });
     expect(mockSearchOccurrences).not.toHaveBeenCalled();
@@ -302,7 +305,7 @@ describe('gbifSearchOccurrences', () => {
         data: {
           reason: 'invalid_filter',
           recovery: {
-            hint: 'The message names the rejected value. A blank filter is not a way to skip one — omit the field instead. Otherwise correct that one filter: geometry is a closed WKT ring in longitude latitude order, geoDistance is latitude,longitude,distance with the distance ending in km or m ("38.17,-3.95,25km"), ranges are "min,max", where "*" may stand for an open end, written with no whitespace between the "*" and the comma ("*,1990"), but never for the whole value, datasetKey is a UUID from gbif_search_datasets, publishingOrg is an organization UUID from gbif_search_publishers, gadmGid is an uppercase GADM GID such as ESP.1_1 taken from a GADM_LEVEL_0_GID through GADM_LEVEL_3_GID facet or the gadm field of gbif_get_occurrence, taxonKey takes a Backbone key and checklistTaxonKey a Catalogue of Life key such as 3WSJV from gbif_match_species, the second only with checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b and the first only without it, typeStatus and establishmentMeans take a concept the message lists, and country and publishingCountry take a GBIF code, exact title, or enum name, ignoring case. Take a canonical code from a COUNTRY or PUBLISHING_COUNTRY facet on gbif_occurrence_facets.',
+            hint: 'The message names the rejected value. To skip a text filter, omit it or send an empty string. Otherwise correct that one filter: geometry is a closed WKT ring in longitude latitude order, geoDistance is latitude,longitude,distance with the distance ending in km or m ("38.17,-3.95,25km"), ranges are "min,max", where "*" may stand for an open end, written with no whitespace between the "*" and the comma ("*,1990"), but never for the whole value, datasetKey is a UUID from gbif_search_datasets, publishingOrg is an organization UUID from gbif_search_publishers, gadmGid is an uppercase GADM GID such as ESP.1_1 taken from a GADM_LEVEL_0_GID through GADM_LEVEL_3_GID facet or the gadm field of gbif_get_occurrence, taxonKey takes a Backbone key and checklistTaxonKey a Catalogue of Life key such as 3WSJV from gbif_match_species, the second only with checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b and the first only without it, each typeStatus and establishmentMeans value must be a concept the message lists, and country and publishingCountry take a GBIF code, exact title, or enum name, ignoring case. Take a canonical code from a COUNTRY or PUBLISHING_COUNTRY facet on gbif_occurrence_facets.',
           },
         },
       },
@@ -310,24 +313,11 @@ describe('gbifSearchOccurrences', () => {
     expect(mockSearchOccurrences).not.toHaveBeenCalled();
   });
 
-  /**
-   * #53 — the guard used to fire on a non-blank value, so an empty string cleared it
-   * and the forward alike and the search ran unscoped. Measured on the built server:
-   * `taxonKey=212` with `datasetKey: ""` returns 2,351,689,943 records and occurrence
-   * 1291505203 as the first, identical to the same call with no datasetKey at all,
-   * where the eBird key returns 1,775,781,186. The caller sees a scoped query and
-   * gets an unscoped answer, which is worse than the one retry a rejection costs.
-   */
-  it('rejects an empty datasetKey instead of searching every dataset', async () => {
-    const ctx = createMockContext({ errors: gbifSearchOccurrences.errors });
-    const input = gbifSearchOccurrences.input.parse({ taxonKey: 212, datasetKey: '' });
-    expect(input.datasetKey).toBe('');
-
-    const err = await gbifSearchOccurrences.handler(input, ctx).catch((e: unknown) => e);
-
-    expect(err).toMatchObject({ data: { reason: 'invalid_filter' } });
-    expect((err as Error).message).toContain('datasetKey');
-    expect(mockSearchOccurrences).not.toHaveBeenCalled();
+  it('omits an empty datasetKey from the request and scope', async () => {
+    mockSearchOccurrences.mockResolvedValue({ count: 0, results: [] });
+    const result = await runToolContract(gbifSearchOccurrences, { taxonKey: 212, datasetKey: '' });
+    expect(result.structuredContent?.scope).toEqual({ taxonKey: 212, occurrenceStatus: 'PRESENT' });
+    expect(mockSearchOccurrences.mock.calls[0]?.[0]).not.toHaveProperty('datasetKey');
   });
 
   it('handles sparse occurrence records', async () => {
@@ -343,7 +333,7 @@ describe('gbifSearchOccurrences', () => {
     const input = gbifSearchOccurrences.input.parse({});
     const result = await gbifSearchOccurrences.handler(input, ctx);
 
-    const occ = result.occurrences[0];
+    const occ = required(result.occurrences[0]);
     expect(occ.key).toBe(999);
     expect(occ.decimalLatitude).toBeUndefined();
     expect(occ.decimalLongitude).toBeUndefined();
@@ -364,7 +354,7 @@ describe('gbifSearchOccurrences', () => {
     const input = gbifSearchOccurrences.input.parse({});
     const result = await gbifSearchOccurrences.handler(input, ctx);
 
-    expect(result.occurrences[0].issues).toBeUndefined();
+    expect(required(result.occurrences[0]).issues).toBeUndefined();
   });
 
   it('formats output including key fields', () => {
@@ -389,7 +379,7 @@ describe('gbifSearchOccurrences', () => {
       ],
     };
     const blocks = gbifSearchOccurrences.format!(output);
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     expect(text).toContain('1000000001');
     expect(text).toContain('5231190');
     expect(text).toContain('Parus major');
@@ -401,7 +391,7 @@ describe('gbifSearchOccurrences', () => {
       occurrences: [{ key: 1, canonicalName: 'Parus major' }],
     };
     const blocks = gbifSearchOccurrences.format!(output);
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     expect(text).toContain('Not available');
   });
 
@@ -545,16 +535,7 @@ describe('gbifSearchOccurrences', () => {
     );
   });
 
-  /**
-   * #54 — the forward tested `?.trim()`, so a blank stateProvince was dropped and the
-   * search ran against the whole surrounding scope. Measured on the built server:
-   * `taxonKey=212` + `country=GB` + `occurrenceStatus=PRESENT` returns 47,672,439
-   * records under `stateProvince: "England"` and 60,290,950 under `""`, which is the
-   * figure the same call returns with the field omitted. A whitespace-only value
-   * returns 60,290,950 too. The caller sees a query scoped to one state or province
-   * and gets the whole country.
-   */
-  it.each(['', '   '])(
+  it.each(['\t', '   '])(
     'rejects stateProvince "%s" instead of searching the whole scope',
     async (blank) => {
       const ctx = createMockContext({ errors: gbifSearchOccurrences.errors });
@@ -565,7 +546,9 @@ describe('gbifSearchOccurrences', () => {
       });
       expect(input.stateProvince).toBe(blank);
 
-      const err = await gbifSearchOccurrences.handler(input, ctx).catch((e: unknown) => e);
+      const err = await Promise.resolve(gbifSearchOccurrences.handler(input, ctx)).catch(
+        (e: unknown) => e,
+      );
 
       expect(err).toMatchObject({ data: { reason: 'invalid_filter' } });
       expect((err as Error).message).toContain('stateProvince');
@@ -799,7 +782,7 @@ describe('gbifSearchOccurrences occurrenceStatus (#36)', () => {
     const input = gbifSearchOccurrences.input.parse({ occurrenceStatus: 'ABSENT' });
     const result = await gbifSearchOccurrences.handler(input, ctx);
 
-    expect(result.occurrences[0].occurrenceStatus).toBe('ABSENT');
+    expect(required(result.occurrences[0]).occurrenceStatus).toBe('ABSENT');
   });
 
   /**
@@ -812,7 +795,7 @@ describe('gbifSearchOccurrences occurrenceStatus (#36)', () => {
         { key: 6222223951, canonicalName: 'Radicipes gracilis', occurrenceStatus: 'ABSENT' },
       ],
     });
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     expect(text).toContain('ABSENT');
   });
 });
@@ -900,9 +883,9 @@ describe('gbifSearchOccurrences iucnRedListCategory (#37)', () => {
     const ctx = createMockContext({ errors: gbifSearchOccurrences.errors });
     const result = await gbifSearchOccurrences.handler(gbifSearchOccurrences.input.parse({}), ctx);
 
-    expect(result.occurrences[0].iucnRedListCategory).toBe('VU');
+    expect(required(result.occurrences[0]).iucnRedListCategory).toBe('VU');
     const blocks = gbifSearchOccurrences.format!(result);
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     expect(text).toContain('IUCN Red List category');
     expect(text).toContain('VU');
   });
@@ -937,7 +920,7 @@ describe('gbifSearchOccurrences taxonomicStatus and eventTime (#44)', () => {
     const ctx = createMockContext({ errors: gbifSearchOccurrences.errors });
     const result = await gbifSearchOccurrences.handler(gbifSearchOccurrences.input.parse({}), ctx);
 
-    const occ = result.occurrences[0];
+    const occ = required(result.occurrences[0]);
     expect(occ.taxonomicStatus).toBe('PROVISIONALLY_ACCEPTED');
     expect(occ.eventTime).toBe('20:15:00+01:00');
   });
@@ -960,7 +943,7 @@ describe('gbifSearchOccurrences taxonomicStatus and eventTime (#44)', () => {
         },
       ],
     });
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     expect(text).toContain('2026-01-28T20:15');
     expect(text).toContain('20:15:00+01:00');
     expect(text).toContain('ACCEPTED');
@@ -978,7 +961,7 @@ describe('gbifSearchOccurrences taxonomicStatus and eventTime (#44)', () => {
     const ctx = createMockContext({ errors: gbifSearchOccurrences.errors });
     const result = await gbifSearchOccurrences.handler(gbifSearchOccurrences.input.parse({}), ctx);
 
-    const occ = result.occurrences[0];
+    const occ = required(result.occurrences[0]);
     expect(occ.taxonomicStatus).toBeUndefined();
     expect(occ.eventTime).toBeUndefined();
     expect(occ.occurrenceStatus).toBeUndefined();
@@ -1334,6 +1317,129 @@ describe('gbifSearchOccurrences reuse, publisher, accepted taxon, and specimen f
     expect(text).toContain('**Accepted taxon:** Quercus&#95;x L.');
   });
 
+  it.each([{}, { checklistKey: 'd7dddbf4-2cf0-4f39-9b2a-bb099caae36c' }])(
+    'keeps Backbone rows without extra interpretations or media under %j',
+    async (input) => {
+      mockSearchOccurrences.mockResolvedValue(
+        page({
+          key: 6130611499,
+          taxonKey: 2882270,
+          taxonomicStatus: 'ACCEPTED',
+          classifications: {
+            '7ddf754f-d193-4cc9-b351-99906754a03b': {
+              usage: { key: '3DSK8' },
+              taxonomicStatus: 'SYNONYM',
+            },
+          },
+          media: [{ references: 'https://www.inaturalist.org/photos/606886090' }],
+        }),
+      );
+      const result = await runToolContract(gbifSearchOccurrences, input);
+      const row = rowsOf(result)[0];
+      expect(row).toMatchObject({ taxonKey: 2882270, taxonomicStatus: 'ACCEPTED' });
+      expect(row).not.toHaveProperty('checklistTaxon');
+      expect(row).not.toHaveProperty('media');
+      expect(firstText(result.content)).not.toMatch(/3DSK8|606886090|SYNONYM/);
+    },
+  );
+
+  it('includes reference-only and two-link media in order when requested', async () => {
+    const reference =
+      'https://bol.mortonarb.org/api/v1/images/mortonpublic/9cac760d-9474-4122-8aea-7a0cd9039537';
+    const photo = 'https://www.inaturalist.org/photos/606886090';
+    const file = 'https://inaturalist-open-data.s3.amazonaws.com/photos/606886090/original.jpg';
+    mockSearchOccurrences.mockResolvedValue(
+      page(
+        { key: 4898035547, media: [{ references: reference }] },
+        {
+          key: 6130611499,
+          media: [
+            { references: photo, identifier: file },
+            { references: null, license: 'CC0' },
+          ],
+        },
+      ),
+    );
+    const result = await runToolContract(gbifSearchOccurrences, { includeMedia: true });
+    expect(rowsOf(result)[0]?.media).toEqual([{ references: reference }]);
+    expect(rowsOf(result)[1]?.media).toEqual([
+      { references: photo, identifier: file },
+      { license: 'CC0' },
+    ]);
+    for (const url of [reference, photo, file])
+      expect(textOf(result)).toContain(`[${url}](<${url}>)`);
+  });
+
+  it('shows the Catalogue of Life synonym beside its Backbone status only where supplied', async () => {
+    const checklistKey = '7ddf754f-d193-4cc9-b351-99906754a03b';
+    mockSearchOccurrences.mockResolvedValue(
+      page(
+        {
+          key: 6130611499,
+          taxonKey: 2882270,
+          taxonomicStatus: 'ACCEPTED',
+          classifications: {
+            [checklistKey]: {
+              usage: { key: '3DSK8', name: 'Fagus × taurica Popl.', rank: 'SPECIES' },
+              acceptedUsage: { key: '3DSK5', name: 'Fagus sylvatica L.' },
+              taxonomicStatus: 'SYNONYM',
+            },
+          },
+        },
+        { key: 2, classifications: { other: { usage: { key: 'OTHER' } } } },
+        { key: 3, classifications: { [checklistKey]: { classification: [{ key: 'PARENT' }] } } },
+        { key: 4 },
+      ),
+    );
+    const result = await runToolContract(gbifSearchOccurrences, {
+      checklistKey,
+      checklistTaxonKey: '3DSK5',
+    });
+    const [row, ...others] = rowsOf(result);
+    expect(row).toMatchObject({
+      taxonKey: 2882270,
+      taxonomicStatus: 'ACCEPTED',
+      checklistTaxon: {
+        checklistKey,
+        taxonKey: '3DSK8',
+        scientificName: 'Fagus × taurica Popl.',
+        rank: 'SPECIES',
+        taxonomicStatus: 'SYNONYM',
+        acceptedTaxonKey: '3DSK5',
+        acceptedScientificName: 'Fagus sylvatica L.',
+      },
+    });
+    for (const other of others) expect(other).not.toHaveProperty('checklistTaxon');
+    const text = firstText(result.content);
+    for (const value of [
+      checklistKey,
+      '2882270',
+      'ACCEPTED',
+      '3DSK8',
+      'Fagus × taurica Popl.',
+      'SPECIES',
+      'SYNONYM',
+      '3DSK5',
+      'Fagus sylvatica L.',
+    ])
+      expect(text).toContain(value);
+    expect(text).not.toMatch(/OTHER|PARENT/);
+    expect(text.match(/\*\*Catalogue of Life\*\*/g)).toHaveLength(1);
+  });
+
+  it('projects the record classification when only the checklist is selected', async () => {
+    const checklistKey = '7ddf754f-d193-4cc9-b351-99906754a03b';
+    mockSearchOccurrences.mockResolvedValue(
+      page({
+        key: 5936628360,
+        classifications: { [checklistKey]: { usage: { key: '58VJB' }, acceptedUsage: null } },
+      }),
+    );
+    const result = await runToolContract(gbifSearchOccurrences, { checklistKey });
+    expect(rowsOf(result)[0]?.checklistTaxon).toEqual({ checklistKey, taxonKey: '58VJB' });
+    expect(firstText(result.content)).toContain('58VJB');
+  });
+
   it('leaves media off every row by default, and sends the same request either way', async () => {
     mockSearchOccurrences.mockResolvedValue(page(woodpecker));
 
@@ -1348,7 +1454,9 @@ describe('gbifSearchOccurrences reuse, publisher, accepted taxon, and specimen f
     });
 
     await runToolContract(gbifSearchOccurrences, { mediaType: 'Sound', includeMedia: true });
-    const [[withoutMedia], [withMedia]] = mockSearchOccurrences.mock.calls;
+    const [first, second] = mockSearchOccurrences.mock.calls;
+    const [withoutMedia] = required(first);
+    const [withMedia] = required(second);
     expect(withMedia).toEqual(withoutMedia);
     expect(withMedia).not.toHaveProperty('includeMedia');
   });

@@ -5,9 +5,10 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { gbifGetOccurrence } from '@/mcp-server/tools/definitions/gbif-get-occurrence.tool.js';
+import { firstText, required, runToolContract } from '../helpers/tool-contract.js';
 
 vi.mock('@/services/gbif/gbif-service.js', () => ({
   getGbifService: vi.fn(),
@@ -28,6 +29,97 @@ describe('gbifGetOccurrence', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(getGbifService).mockReturnValue({ getOccurrence: mockGetOccurrence } as never);
+  });
+
+  it('links media references independently of both file and record URLs', async () => {
+    const record = 'https://www.inaturalist.org/observations/334217117';
+    const photo = 'https://www.inaturalist.org/photos/606886090';
+    const file = 'https://inaturalist-open-data.s3.amazonaws.com/photos/606886090/original.jpg';
+    mockGetOccurrence.mockResolvedValue({
+      key: 6130611499,
+      references: record,
+      media: [
+        { identifier: file, references: photo, rightsHolder: 'Vyacheslav Luzanov' },
+        { references: '[other](bad)' },
+        { references: null, type: 'Sound' },
+      ],
+    });
+    const result = await runToolContract(gbifGetOccurrence, { occurrenceKey: 6130611499 });
+    expect(wireOf(result).references).toBe(record);
+    expect(wireOf(result)).not.toHaveProperty('checklistTaxon');
+    expect(textOf(result)).not.toContain('Catalogue of Life');
+    expect(wireOf(result).media).toEqual([
+      { identifier: file, references: photo, rightsHolder: 'Vyacheslav Luzanov' },
+      { references: '[other](bad)' },
+      { type: 'Sound' },
+    ]);
+    for (const url of [record, photo, file]) expect(textOf(result)).toContain(`[${url}](<${url}>)`);
+    expect(textOf(result)).toContain('&#91;other&#93;&#40;bad&#41;');
+  });
+
+  it('keeps the Catalogue of Life species and both equal keys beside the Backbone genus', async () => {
+    const checklistKey = '7ddf754f-d193-4cc9-b351-99906754a03b';
+    const name = 'Quercus × sternbergii Lübbert ex Lamant & Coombes';
+    mockGetOccurrence.mockResolvedValue({
+      key: 4898035547,
+      taxonRank: 'GENUS',
+      scientificName: 'Quercus',
+      classifications: {
+        [checklistKey]: {
+          usage: { key: 'CDY2T', name, rank: 'SPECIES' },
+          acceptedUsage: { key: 'CDY2T', name },
+          taxonomicStatus: 'ACCEPTED',
+        },
+      },
+    });
+    const result = await runToolContract(gbifGetOccurrence, { occurrenceKey: 4898035547 });
+    expect(wireOf(result)).toMatchObject({
+      taxonRank: 'GENUS',
+      scientificName: 'Quercus',
+      checklistTaxon: {
+        checklistKey,
+        taxonKey: 'CDY2T',
+        scientificName: name,
+        rank: 'SPECIES',
+        acceptedTaxonKey: 'CDY2T',
+        acceptedScientificName: name,
+        taxonomicStatus: 'ACCEPTED',
+      },
+    });
+    expect(textOf(result).match(/CDY2T/g)).toHaveLength(2);
+    for (const value of [
+      checklistKey,
+      'Quercus × sternbergii Lübbert ex Lamant &#38; Coombes',
+      'GENUS',
+      'SPECIES',
+      'ACCEPTED',
+    ])
+      expect(textOf(result)).toContain(value);
+  });
+
+  it('omits missing checklist fields independently without borrowing names or keys', async () => {
+    const checklistKey = '7ddf754f-d193-4cc9-b351-99906754a03b';
+    mockGetOccurrence.mockResolvedValue({
+      key: 1,
+      taxonKey: 42,
+      scientificName: 'Quercus',
+      classifications: {
+        [checklistKey]: {
+          usage: { key: null, name: '*oak*', rank: null },
+          acceptedUsage: { key: '0088', name: null },
+          taxonomicStatus: null,
+        },
+      },
+    });
+    const result = await runToolContract(gbifGetOccurrence, { occurrenceKey: 1 });
+    expect(wireOf(result).checklistTaxon).toEqual({
+      checklistKey,
+      scientificName: '*oak*',
+      acceptedTaxonKey: '0088',
+    });
+    expect(textOf(result)).toContain('&#42;oak&#42;');
+    expect(textOf(result)).toContain('0088');
+    expect(textOf(result)).not.toMatch(/null|undefined/);
   });
 
   it('returns full occurrence record', async () => {
@@ -94,7 +186,7 @@ describe('gbifGetOccurrence', () => {
     expect(result.lifeStage).toBe('ADULT');
     expect(result.issues).toEqual(['TAXON_MATCH_FUZZY']);
     expect(result.media).toHaveLength(1);
-    expect(result.media![0].type).toBe('StillImage');
+    expect(required(result.media![0]).type).toBe('StillImage');
   });
 
   it('throws not_found when key is missing', async () => {
@@ -219,7 +311,7 @@ describe('gbifGetOccurrence', () => {
       datasetKey: 'abc-123',
     };
     const blocks = gbifGetOccurrence.format!(output);
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     expect(text).toContain('1000000001');
     expect(text).toContain('5231190');
     expect(text).toContain('Parus major');
@@ -229,13 +321,13 @@ describe('gbifGetOccurrence', () => {
 
   it('formats date as Not available when absent', () => {
     const blocks = gbifGetOccurrence.format!({ key: 1, canonicalName: 'Parus major' });
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     expect(text).toContain('Not available');
   });
 
   it('formats coordinates as Not available when absent', () => {
     const blocks = gbifGetOccurrence.format!({ key: 1 });
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     expect(text).toContain('Not available');
   });
 
@@ -251,7 +343,7 @@ describe('gbifGetOccurrence', () => {
       gadm: { level0: { gid: 'SWE', name: 'Sweden' } },
       identifiers: [{ type: 'URL', identifier: '333428940' }],
     });
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     expect(text).toContain('Class: Aves (212)');
     expect(text).toContain('https://www.inaturalist.org/observations/333428940');
     expect(text).toContain('Sweden');
@@ -261,7 +353,7 @@ describe('gbifGetOccurrence', () => {
 
   it('renders a class key when the class name is absent (#27 content parity)', () => {
     const blocks = gbifGetOccurrence.format!({ key: 1, classKey: 212 });
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     expect(text).toContain('Class key: 212');
   });
 
@@ -385,7 +477,7 @@ describe('gbifGetOccurrence newly surfaced record fields', () => {
 
     expect(result.occurrenceStatus).toBe('ABSENT');
     const blocks = gbifGetOccurrence.format!(result);
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     expect(text).toContain('ABSENT');
   });
 
@@ -403,7 +495,7 @@ describe('gbifGetOccurrence newly surfaced record fields', () => {
     expect(result.gadm?.level3).toEqual({ gid: 'ZAF.6.1.1_1', name: 'Bushbuckridge' });
 
     const blocks = gbifGetOccurrence.format!(result);
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     expect(text).toContain('Bushbuckridge (ZAF.6.1.1_1)');
     expect(text).toMatch(/South Africa.*Bushbuckridge/);
   });
@@ -454,7 +546,7 @@ describe('gbifGetOccurrence newly surfaced record fields', () => {
       eventDate: '2024-03-11T09:15:50',
       eventTime: '09:15:50+02:00',
     });
-    const text = blocks[0].type === 'text' ? blocks[0].text : '';
+    const text = firstText(blocks);
     expect(text).toContain('Taxonomic status:** ACCEPTED');
     expect(text).toContain('IUCN Red List category:** VU');
     expect(text).toContain('2024-03-11T09:15:50');
@@ -946,6 +1038,8 @@ describe('gbifGetOccurrence withheld information, references, remarks, and sampl
     expect(shape.dateIdentified.description).toContain('T00:00:00');
     expect(shape.dateIdentified.description).toContain('-01-01T00:00:00');
     expect(shape.isInCluster.description).toContain('isInCluster filter');
+    expect(shape.isInCluster.description).toContain('includeRelated');
+    expect(gbifGetOccurrence.description).toMatch(/experimental.*candidate.*duplicate/i);
     expect(shape.informationWithheld.description).toContain('withheld');
     expect(shape.dataGeneralizations.description).toContain('informationWithheld');
     expect(shape.datasetName.description).toContain('gbif_get_dataset');
@@ -954,6 +1048,16 @@ describe('gbifGetOccurrence withheld information, references, remarks, and sampl
     expect(gbifGetOccurrence.description).not.toContain('complete');
     for (const field of ['informationWithheld', 'dataGeneralizations', 'references', 'isInCluster'])
       expect(gbifGetOccurrence.description).toContain(field);
+  });
+
+  it('rejects a non-boolean includeRelated before reading detail', async () => {
+    const result = await runToolContract(gbifGetOccurrence, {
+      occurrenceKey: 1,
+      includeRelated: 'maybe',
+    });
+    expect(result.structuredContent?.error?.data).toMatchObject({ reason: 'invalid_arguments' });
+    expect(firstText(result.content)).toContain('includeRelated');
+    expect(mockGetOccurrence).not.toHaveBeenCalled();
   });
 });
 

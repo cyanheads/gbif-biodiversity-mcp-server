@@ -16,7 +16,13 @@ import {
   TAXONOMIC_STATUS_VALUES,
 } from '@/services/gbif/types.js';
 import { clampReadLimit, readLimitSchema } from '../read-limits.js';
-import { escapeMarkdownText, firstBlankFilter, isGbifUuid } from '../utils.js';
+import {
+  blankTextFilterViolation,
+  escapeMarkdownText,
+  isGbifUuid,
+  kingdomMismatch,
+  omitEmptyFilters,
+} from '../utils.js';
 
 /**
  * Largest `offset + limit` GBIF's `/species/search` serves, whatever the query,
@@ -43,21 +49,29 @@ function scopeAlternatives(
 ): string {
   const canonicalName = name.trim().toLowerCase();
   const kingdomName = kingdom?.trim().toLowerCase();
-  const candidates = alternatives
-    .filter(
-      (candidate) =>
-        candidate.matchType === 'EXACT' &&
-        candidate.rank === rank &&
-        (candidate.scientificName?.trim() || candidate.usageKey !== undefined) &&
-        candidate.canonicalName?.toLowerCase() === canonicalName &&
-        (kingdomName === undefined || candidate.kingdom?.toLowerCase() === kingdomName) &&
-        (familyKey === undefined || candidate.familyKey === familyKey),
+  const matching = [];
+  const outside = [];
+  for (const candidate of alternatives) {
+    if (
+      candidate.matchType !== 'EXACT' ||
+      candidate.rank !== rank ||
+      (!candidate.scientificName?.trim() && candidate.usageKey === undefined) ||
+      candidate.canonicalName?.toLowerCase() !== canonicalName ||
+      (familyKey !== undefined && candidate.familyKey !== familyKey)
     )
-    .map(
-      (candidate) =>
-        `- ${candidate.scientificName?.trim() ? candidate.scientificName : 'Unknown scientific name; look up the usage key with gbif_get_species'} (kingdom: ${candidate.kingdom || 'unknown'}, status: ${candidate.status || 'unknown'}, backbone usage key: ${candidate.usageKey ?? 'unknown'})`,
-    );
-  return candidates.length > 0 ? `\n\nExact candidates:\n${candidates.join('\n')}` : '';
+      continue;
+    const actual = candidate.kingdom?.trim().toLowerCase();
+    if (!kingdomName || actual === kingdomName) matching.push(candidate);
+    else if (actual) outside.push(candidate);
+  }
+  const heading = matching.length
+    ? 'Exact candidates'
+    : 'Exact candidates outside the requested kingdom';
+  const candidates = (matching.length ? matching : outside).map(
+    (candidate) =>
+      `- ${candidate.scientificName?.trim() ? candidate.scientificName : 'Unknown scientific name; look up the usage key with gbif_get_species'} (kingdom: ${candidate.kingdom || 'unknown'}, status: ${candidate.status || 'unknown'}, backbone usage key: ${candidate.usageKey ?? 'unknown'})`,
+  );
+  return candidates.length > 0 ? `\n\n${heading}:\n${candidates.join('\n')}` : '';
 }
 
 /**
@@ -165,14 +179,14 @@ function overCeilingNotice(totalCount: number): string | undefined {
 export const gbifSearchSpecies = tool('gbif_search_species', {
   title: 'Search Species Taxonomy',
   description:
-    'Search or browse the GBIF backbone taxonomy by default, or an explicit checklist datasetKey. Accepts scientific name fragments, rank and taxonomic status filters, and higher-taxon constraints — status ["ACCEPTED"] with rank SPECIES under a genus lists only that genus\'s accepted species. Useful for exploring what species exist under a higher taxon (e.g., "list all families of Coleoptera"), for simple name-fragment searches, or when gbif_match_species returns too narrow a result. kingdom, family, and genus scope the browse to a higher taxon: each is resolved to its backbone key before the search runs, so the narrowest one supplied is what scopes, an alternative name resolves to the taxon it is a synonym of, and a name that matches no backbone taxon at that rank fails rather than returning the whole index. Names are matched by their exact spelling in any letter case, never fuzzily. Paginated — use limit and offset to walk through results, up to an offset + limit of 100,000.',
+    'Search or browse the GBIF backbone taxonomy by default, or an explicit checklist datasetKey. Accepts scientific name fragments, rank and taxonomic status filters, and higher-taxon constraints — status ["ACCEPTED"] with rank SPECIES under a genus lists only that genus\'s accepted species. Useful for exploring what species exist under a higher taxon (e.g., "list all families of Coleoptera"), for simple name-fragment searches, or when gbif_match_species returns too narrow a result. The narrowest of kingdom, family and genus scopes the search by backbone key. With family or genus, kingdom is a hint and notice flags a different returned kingdom. Scope names require exact spelling in any letter case. A synonym scopes to its accepted taxon. An unresolved scope fails the call. Paginated — use limit and offset to walk through results, up to an offset + limit of 100,000.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     q: z
       .string()
       .optional()
       .describe(
-        'Name fragment to search for. Matches scientific and vernacular names. Omit the field to browse without a name term — a blank or whitespace-only value is rejected rather than sent, because GBIF answers a blank one with the whole name index and a whitespace-only one with nothing, and neither is the search a caller who filled the field was asking for.',
+        'Name fragment to search for. Matches scientific and vernacular names. Omit or send an empty string to browse the whole name index within the chosen scope. Whitespace alone is invalid.',
       ),
     rank: z
       .enum(['KINGDOM', 'PHYLUM', 'CLASS', 'ORDER', 'FAMILY', 'GENUS', 'SPECIES', 'SUBSPECIES'])
@@ -189,26 +203,26 @@ export const gbifSearchSpecies = tool('gbif_search_species', {
       .string()
       .optional()
       .describe(
-        'Scope the search to a kingdom, by name — "Animalia", "Plantae", "Fungi". Resolved to its backbone key before the search runs, and matched by its exact spelling in any letter case, never fuzzily. Supplied alongside family or genus it disambiguates that name rather than scoping on its own — "Prunella" alone names both a bird genus and a plant genus and resolves to neither. Omit the field to browse every kingdom; a blank or whitespace-only value is rejected rather than dropped.',
+        'Alone, scope to a kingdom by its exact name in any letter case, such as "Animalia", "Plantae" or "Fungi". With family or genus, this is a hint to distinguish names shared across kingdoms, such as "Prunella". GBIF can return another kingdom. An empty string leaves this filter unset. Whitespace alone is invalid.',
       ),
     family: z
       .string()
       .optional()
       .describe(
-        'Scope the search to a family, by name — "Paridae", "Fagaceae". Resolved to its backbone key before the search runs, so an alternative family name lands on the taxon it is a synonym of ("Compositae" scopes to Asteraceae). Matched by its exact spelling in any letter case, never fuzzily. If an unresolved name has exact candidates, retry with the full scientific name of the intended family shown in the error, including its authorship. Supplied with genus, it must be that genus\'s own family. Omit the field to browse every family; a blank or whitespace-only value is rejected rather than dropped.',
+        'Scope the search to a family, by name — "Paridae", "Fagaceae". Resolved to its backbone key before the search runs, so an alternative family name lands on the taxon it is a synonym of ("Compositae" scopes to Asteraceae). Matched by its exact spelling in any letter case, never fuzzily. If an unresolved name has exact candidates, retry with the full scientific name of the intended family shown in the error, including its authorship. Supplied with genus, it must be that genus\'s own family. An empty string leaves this filter unset. Whitespace alone is invalid.',
       ),
     genus: z
       .string()
       .optional()
       .describe(
-        'Scope the search to a genus, by name — "Quercus", "Parus". Resolved to its backbone key before the search runs, and it is the narrowest of the three, so it is what scopes when kingdom or family is supplied too. Matched by its exact spelling in any letter case, never fuzzily. Use kingdom to distinguish a name shared across kingdoms, such as "Prunella". If an unresolved name has exact candidates, retry with the full scientific name of the intended genus shown in the error, including its authorship. Omit the field to browse every genus; a blank or whitespace-only value is rejected rather than dropped.',
+        'Scope the search to a genus, by name — "Quercus", "Parus". Resolved to its backbone key before the search runs, and it is the narrowest of the three, so it is what scopes when kingdom or family is supplied too. Matched by its exact spelling in any letter case, never fuzzily. Use kingdom to distinguish a name shared across kingdoms, such as "Prunella". If an unresolved name has exact candidates, retry with the full scientific name of the intended genus shown in the error, including its authorship. An empty string leaves this filter unset. Whitespace alone is invalid.',
       ),
     isExtinct: z.boolean().optional().describe('Filter to extinct (true) or extant (false) taxa.'),
     datasetKey: z
       .string()
       .optional()
       .describe(
-        'Scope to a specific checklist dataset UUID (8-4-4-4-12 hex). Omit the field to search the GBIF backbone — an empty string is rejected rather than read as no scope, because GBIF answers a blank datasetKey with the unfiltered backbone result.',
+        'Scope to a specific checklist dataset UUID (8-4-4-4-12 hex). An empty string selects the default GBIF backbone. Whitespace alone is invalid.',
       ),
     limit: readLimitSchema(z.number().int().min(1), 1000)
       .default(20)
@@ -300,7 +314,7 @@ export const gbifSearchSpecies = tool('gbif_search_species', {
       .string()
       .optional()
       .describe(
-        'Guidance when results are empty, paging overshot, an oversized read limit was clamped, or more taxa match than the 100,000 offset+limit ceiling lets a caller page to. Absent when none applies.',
+        'Flags a kingdom mismatch on a family or genus lookup, empty results, paging overshoot, a clamped read limit or more matches than the 100,000 offset+limit ceiling allows. Absent when none applies.',
       ),
   },
   enrichmentTrailer: { status: { render: (status) => `**status:** ${JSON.stringify(status)}` } },
@@ -316,16 +330,16 @@ export const gbifSearchSpecies = tool('gbif_search_species', {
     {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.InvalidParams,
-      when: 'q, kingdom, family, genus, or datasetKey was supplied blank or whitespace-only, datasetKey is not an 8-4-4-4-12 hex UUID, or GBIF rejected another filter value as malformed.',
+      when: 'q, kingdom, family, genus, or datasetKey contains only whitespace, datasetKey is not an 8-4-4-4-12 hex UUID, or GBIF rejected another filter value as malformed.',
       recovery:
-        'A blank filter is not a way to skip one — omit the field instead. Otherwise supply datasetKey as the 8-4-4-4-12 hex UUID of a checklist dataset from gbif_search_datasets with type CHECKLIST, or omit it to search the backbone.',
+        'To skip a text filter, omit it or send an empty string. Otherwise supply datasetKey as the 8-4-4-4-12 hex UUID of a checklist dataset from gbif_search_datasets with type CHECKLIST, or omit it to search the backbone.',
     },
     {
       reason: 'unresolved_taxon_scope',
       code: JsonRpcErrorCode.NotFound,
       when: 'kingdom, family, or genus did not resolve to a GBIF backbone taxon at that rank. Causes include a misspelling, the wrong rank, and a family or genus name shared across kingdoms or among several taxa within one kingdom.',
       recovery:
-        'If the error lists a candidate name, retry with its full scientific name including authorship and any year. Supply kingdom if the same genus or family name occurs across kingdoms. Otherwise check the spelling, which must be exact in any letter case, and use gbif_match_species to confirm the name belongs to the requested rank.',
+        'If the error lists a candidate name, retry with its full scientific name including authorship and any year. Correct or omit kingdom if it differs from the candidate’s kingdom. Supply kingdom if the same genus or family name occurs across kingdoms. Otherwise check the spelling, which must be exact in any letter case, and use gbif_match_species to confirm the name belongs to the requested rank.',
     },
     {
       reason: 'conflicting_taxon_scope',
@@ -338,7 +352,7 @@ export const gbifSearchSpecies = tool('gbif_search_species', {
 
   async handler(input, ctx) {
     const clamp = clampReadLimit(input.limit, 1000, 'gbif_search_species', 'limit', ctx);
-    input = { ...input, limit: clamp.applied };
+    input = { ...omitEmptyFilters(input), limit: clamp.applied };
     ctx.log.info('Searching species taxonomy', { q: input.q, rank: input.rank });
 
     // On the applied limit, so a clamped page that fits is still sent.
@@ -349,40 +363,14 @@ export const gbifSearchSpecies = tool('gbif_search_species', {
       );
     }
 
-    /**
-     * Every filter is checked on presence rather than on a non-blank value.
-     * `/species/search` answers the two blank `q` forms two different ways and
-     * neither is the search that was asked for: `?q=` returns the whole
-     * 46,623,754-name index, `?q=%20%20` returns nothing. One space between the
-     * whole backbone and an empty page is not a distinction a caller can plan
-     * around. `kingdom`, `family`, and `genus` follow the rule because they scope:
-     * a blank one resolves to no backbone taxon, and rejecting it by name beats
-     * reporting that the empty string is not a kingdom.
-     */
-    const blankFilter = firstBlankFilter({
+    const violation = blankTextFilterViolation({
       q: input.q,
       kingdom: input.kingdom,
       family: input.family,
       genus: input.genus,
     });
-    if (blankFilter) {
-      throw ctx.fail(
-        'invalid_filter',
-        `${blankFilter} was supplied blank. Omit the field to leave it unfiltered — a blank value is not a way to skip a filter.`,
-      );
-    }
+    if (violation) throw ctx.fail('invalid_filter', violation);
 
-    /**
-     * Checked whenever datasetKey is present, not only when it is non-blank. A
-     * malformed key is rejected locally so the failure carries this tool's recovery
-     * hint instead of a bare upstream 400 that costs a round trip and the retry
-     * budget. The empty string is rejected for the opposite reason: it draws no error
-     * at all — `/species/search?datasetKey=` answers 200 with the unfiltered backbone
-     * result, so a `?.trim()` guard would drop the scope and return the same 4,972 taxa
-     * under q=Aves that the unscoped call returns, to a caller who believed the search
-     * was confined to one checklist. Letter case stays unchecked: this route resolves a
-     * key either way, unlike `/dataset/search`'s two organization filters.
-     */
     if (input.datasetKey !== undefined && !isGbifUuid(input.datasetKey)) {
       throw ctx.fail(
         'invalid_filter',
@@ -399,17 +387,14 @@ export const gbifSearchSpecies = tool('gbif_search_species', {
      * an option: `/species/search` OR-s repeated `higherTaxonKey` values rather
      * than intersecting them (keys 1 and 6 together return 6,534,100, their exact
      * sum), so a kingdom sent beside a family would widen the search the family
-     * narrowed. The three nest, so the narrowest is the intersection — once the
-     * broader ones are confirmed to contain it, which is what the two checks below
-     * are for.
+     * narrowed. The genus must belong to the supplied family.
      *
      * The kingdom rides along as GBIF's own disambiguator on the narrower lookups
      * instead of being resolved separately: it is what makes a name several
      * kingdoms share resolve at all ("Prunella" with kingdom Animalia matches the
      * accentor genus 2495070, with Plantae the self-heal genus 2926553, and alone
-     * matches nothing), and it rejects a contradiction upstream ("Paridae" under
-     * kingdom Plantae matches nothing). So it only needs a lookup of its own when
-     * nothing narrower was supplied.
+     * matches nothing). Even strict matches can disagree with this hint, so
+     * disclose the returned kingdom when they do.
      *
      * Matched strictly. Fuzzy matching is right for a search term and wrong for a
      * scope: `Fagacae` fuzzy-matches Fagaceae at confidence 85, and `Quercus`
@@ -547,7 +532,10 @@ export const gbifSearchSpecies = tool('gbif_search_species', {
       scopedBy: scope?.field,
       datasetKey: input.datasetKey,
     });
-    const combinedNotice = [clamp.notice, notice, overCeilingNotice(totalCount)]
+    const mismatches = new Set(
+      resolved.map(({ params, match }) => kingdomMismatch(params.kingdom, match.kingdom)),
+    );
+    const combinedNotice = [clamp.notice, notice, overCeilingNotice(totalCount), ...mismatches]
       .filter(Boolean)
       .join(' ');
     if (combinedNotice) ctx.enrich.notice(combinedNotice);
