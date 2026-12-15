@@ -4,7 +4,7 @@ description: Use with gbif_* tools to map where and when a taxon was recorded, l
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.2"
+  version: "1.3"
 ---
 
 ## Scope
