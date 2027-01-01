@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.9.0](changelog/0.9.x/0.9.0.md) — 2026-12-31
+
+Find administrative areas by name and use their GIDs to filter GBIF occurrence records.
+
 ## [0.8.4](changelog/0.8.x/0.8.4.md) — 2026-12-15
 
 Query up to 1,000 taxon keys together and inspect the reasons GBIF linked occurrence records.

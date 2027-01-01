@@ -1,6 +1,6 @@
 # gbif-biodiversity-mcp-server - Directory Structure
 
-Generated on: 2027-01-01 03:41:41
+Generated on: 2027-01-01 04:01:49
 
 ```text
 gbif-biodiversity-mcp-server/
@@ -32,6 +32,7 @@ gbif-biodiversity-mcp-server/
 │   ├── 0.6.x/
 │   ├── 0.7.x/
 │   ├── 0.8.x/
+│   ├── 0.9.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md
