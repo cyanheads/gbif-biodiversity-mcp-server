@@ -1,6 +1,6 @@
 # gbif-biodiversity-mcp-server - Directory Structure
 
-Generated on: 2026-12-15 12:11:30
+Generated on: 2027-01-01 03:41:41
 
 ```text
 gbif-biodiversity-mcp-server/
@@ -140,7 +140,6 @@ gbif-biodiversity-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   ├── split-changelog.ts
 │   └── tree.ts
@@ -169,17 +168,27 @@ gbif-biodiversity-mcp-server/
 │   │       │   ├── gbif-match-species.tool.ts
 │   │       │   ├── gbif-occurrence-facets.tool.ts
 │   │       │   ├── gbif-search-datasets.tool.ts
+│   │       │   ├── gbif-search-gadm-areas.tool.ts
 │   │       │   ├── gbif-search-occurrences.tool.ts
 │   │       │   ├── gbif-search-publishers.tool.ts
 │   │       │   └── gbif-search-species.tool.ts
 │   │       ├── country-filters.ts
+│   │       ├── dataset-detail.ts
+│   │       ├── match-guidance.ts
+│   │       ├── occurrence-dimensions.ts
 │   │       ├── occurrence-projections.ts
+│   │       ├── occurrence-query-notices.ts
 │   │       ├── read-limits.ts
+│   │       ├── species-key.ts
+│   │       ├── species-status.ts
 │   │       └── utils.ts
 │   ├── services/
 │   │   └── gbif/
 │   │       ├── gbif-service.ts
+│   │       ├── occurrence-key-checks.ts
 │   │       ├── occurrence-predicate.ts
+│   │       ├── search-count.ts
+│   │       ├── species-data.ts
 │   │       └── types.ts
 │   └── index.ts
 ├── tests/
@@ -200,6 +209,7 @@ gbif-biodiversity-mcp-server/
 │   │   └── occurrence-predicate.test.ts
 │   ├── tools/
 │   │   ├── annotations.test.ts
+│   │   ├── country-filters.test.ts
 │   │   ├── dataset-metadata-contract.test.ts
 │   │   ├── description-guidance.test.ts
 │   │   ├── gbif-bulk-match-species.tool.test.ts
@@ -212,13 +222,16 @@ gbif-biodiversity-mcp-server/
 │   │   ├── gbif-match-species.tool.test.ts
 │   │   ├── gbif-occurrence-facets.tool.test.ts
 │   │   ├── gbif-search-datasets.tool.test.ts
+│   │   ├── gbif-search-gadm-areas.tool.test.ts
 │   │   ├── gbif-search-occurrences.tool.test.ts
 │   │   ├── gbif-search-publishers.tool.test.ts
 │   │   ├── gbif-search-species.tool.test.ts
 │   │   ├── occurrence-workflow.test.ts
 │   │   ├── read-limit-contract.test.ts
 │   │   ├── read-limits.test.ts
+│   │   ├── registry-contract.test.ts
 │   │   ├── security.test.ts
+│   │   ├── species-workflow.test.ts
 │   │   └── utils.test.ts
 │   └── credential-claims.test.ts
 ├── .dockerignore
