@@ -26,6 +26,7 @@ describe('gbifOccurrenceFacets', () => {
     vi.clearAllMocks();
     vi.mocked(getGbifService).mockReturnValue({
       getOccurrenceFacets: mockGetOccurrenceFacets,
+      checkOccurrenceKeys: async () => [],
     } as never);
   });
 
@@ -33,6 +34,7 @@ describe('gbifOccurrenceFacets', () => {
     ['RECORDED_BY', 'recordedBy', '* 3', '&#42; 3'],
     ['INSTITUTION_CODE', 'institutionCode', 'a_b', 'a&#95;b'],
     ['STATE_PROVINCE', 'stateProvince', 'A &amp; B', 'A &#38;amp; B'],
+    ['VERBATIM_SCIENTIFIC_NAME', 'verbatimScientificName', 'a *b* & c', 'a &#42;b&#42; &#38; c'],
   ])(
     'renders literal %s buckets and reapplies their raw values',
     async (facet, filter, name, markdown) => {
@@ -205,23 +207,23 @@ describe('gbifOccurrenceFacets', () => {
     expect(result.counts).toHaveLength(0);
   });
 
-  it('handles null name and count in facet entries', async () => {
+  it.each([
+    { name: null, count: 7 },
+    { name: '2021', count: null },
+  ])('refuses an unidentified or uncounted bucket %j', async (bucket) => {
     mockGetOccurrenceFacets.mockResolvedValue({
       count: 10,
       facets: [
         {
           field: 'YEAR',
-          counts: [{ name: null, count: null }],
+          counts: [bucket],
         },
       ],
     });
 
-    const ctx = createMockContext({ errors: gbifOccurrenceFacets.errors });
-    const input = gbifOccurrenceFacets.input.parse({ facet: 'YEAR' });
-    const result = await gbifOccurrenceFacets.handler(input, ctx);
-
-    expect(required(result.counts[0]).name).toBe('');
-    expect(required(result.counts[0]).count).toBe(0);
+    const result = await runToolContract(gbifOccurrenceFacets, { facet: 'YEAR' });
+    expect(result.structuredContent?.error?.code).toBe(JsonRpcErrorCode.SerializationError);
+    expect(firstText(result.content)).toContain('GBIF');
   });
 
   it('formats output with facet name and counts', () => {
@@ -878,6 +880,7 @@ describe('gbifOccurrenceFacets occurrenceStatus and IUCN dimensions', () => {
     vi.clearAllMocks();
     vi.mocked(getGbifService).mockReturnValue({
       getOccurrenceFacets: mockGetOccurrenceFacets,
+      checkOccurrenceKeys: async () => [],
     } as never);
     mockGetOccurrenceFacets.mockResolvedValue({ count: 0, facets: [] });
   });

@@ -20,7 +20,15 @@ import {
   httpErrorFromResponse,
   withRetry,
 } from '@cyanheads/mcp-ts-core/utils';
+import { checkOccurrenceKeys } from './occurrence-key-checks.js';
 import { occurrencePredicate } from './occurrence-predicate.js';
+import { searchCount } from './search-count.js';
+import {
+  catalogueUsages,
+  iucnCategory,
+  type RelatedList,
+  relatedSpeciesPage,
+} from './species-data.js';
 import {
   type ChecklistKey,
   COL_XR_CHECKLIST_KEY,
@@ -52,12 +60,34 @@ const REPOSITORY_URL = 'https://github.com/cyanheads/gbif-biodiversity-mcp-serve
 const HTML_RESPONSE = /^\s*<(!DOCTYPE\s+html|html[\s>])/i;
 
 /**
- * Deadline for the secondary occurrence count that fills a dataset's record
- * count. Shorter than the configured request timeout because the count is
- * supplementary — the dataset record is already in hand and must not wait long
- * for a field that is allowed to be absent.
+ * An optional lookup should not hold an existing record for a full request timeout.
  */
-const RECORD_COUNT_TIMEOUT_MS = 3_000;
+const SUPPLEMENT_TIMEOUT_MS = 3_000;
+const SPECIES_LOOKUP = { retryDeadlineMs: 15_000 } as const;
+const SCIENTIFIC_NAME_TERM = 'http://rs.tdwg.org/dwc/terms/scientificName';
+const VERBATIM_NAME = z.object({ [SCIENTIFIC_NAME_TERM]: z.string().nullish() });
+const DATASET_COUNT = z.number().int().nonnegative();
+
+const region = z.object({ id: z.string().min(1), name: z.string().nullish() });
+const gadmPage = z.object({
+  count: z.int().nonnegative(),
+  limit: z.int().positive(),
+  offset: z.int().nonnegative(),
+  endOfRecords: z.boolean(),
+  results: z.array(
+    region.extend({
+      gadmLevel: z.int(),
+      englishType: z.array(z.string()),
+      variantName: z.array(z.string()),
+      higherRegions: z.array(region),
+    }),
+  ),
+});
+// Resolve each field independently so an unreadable title cannot hide a country.
+const DATASET_PUBLISHER = z.object({
+  country: z.unknown().optional(),
+  title: z.unknown().optional(),
+});
 
 /**
  * Label lookups in flight at once, shared by every concurrent facet call. A labeled
@@ -280,6 +310,11 @@ export class GbifService {
     name: 'gbif-facet-labels',
     maxConcurrent: FACET_LABEL_CONCURRENCY,
   });
+  private readonly tiePacer = createPacer({
+    name: 'gbif-match-diagnostics',
+    maxConcurrent: 8,
+    maxQueueDepth: 50,
+  });
   private readonly scopeDiagnosticPacer = createPacer({
     name: 'gbif-scope-diagnostics',
     maxConcurrent: 4,
@@ -336,7 +371,7 @@ export class GbifService {
     url: string,
     ctx: Context,
     opts: RequestOptions,
-    read: (body: string) => T,
+    read: (body: string, status: number) => T,
   ): Promise<T> {
     const timeoutMs = opts.timeoutMs ?? this.timeoutMs;
     const { deadline } = opts;
@@ -388,7 +423,7 @@ export class GbifService {
         if (opts.relatedOccurrenceKey === undefined && HTML_RESPONSE.test(text)) {
           throw serviceUnavailable('GBIF API returned HTML — likely rate-limited or unavailable.');
         }
-        return read(text);
+        return read(text, response.status);
       } catch (err) {
         // Identity-match the reason, not the rejection value: an abort reason may
         // be any type, so an `instanceof Error` gate would drop the timeout into
@@ -403,6 +438,14 @@ export class GbifService {
         // By identity too: what `fetch` rejects with on an abort varies by runtime.
         if (deadline?.aborted && controller.signal.reason === deadline.reason)
           throw deadline.reason;
+        // A complete response with the wrong shape is not a transient transport failure.
+        if (err instanceof z.ZodError) {
+          throw serializationError(
+            'GBIF returned a response with an unexpected structure.',
+            { retryable: false },
+            { cause: err },
+          );
+        }
         throw err;
       } finally {
         clearTimeout(timeoutId);
@@ -430,14 +473,16 @@ export class GbifService {
       rank?: string;
     },
     ctx: Context,
+    verbose = false,
   ): Promise<RawSpeciesMatch> {
     const queryParams: Record<string, unknown> = { name: params.name };
     if (params.strict !== undefined) queryParams.strict = params.strict;
     if (params.kingdom) queryParams.kingdom = params.kingdom;
     if (params.rank) queryParams.rank = params.rank;
+    if (verbose) queryParams.verbose = true;
     const url = this.buildUrl('/species/match', queryParams);
     ctx.log.debug('Matching species', { name: params.name });
-    return this.getJson<RawSpeciesMatch>(url, ctx);
+    return this.readMatch(url, ctx, verbose);
   }
 
   /** Best-effort alternatives for an already unresolved strict backbone scope. */
@@ -482,6 +527,7 @@ export class GbifService {
       rank?: string;
     },
     ctx: Context,
+    verbose = false,
   ): Promise<RawChecklistSpeciesMatch> {
     if (this.v2BaseUrl === undefined) {
       return Promise.reject(
@@ -497,18 +543,62 @@ export class GbifService {
     if (params.strict !== undefined) queryParams.strict = params.strict;
     if (params.kingdom) queryParams.kingdom = params.kingdom;
     if (params.rank) queryParams.taxonRank = params.rank;
+    if (verbose) queryParams.verbose = true;
     const url = this.buildUrl('/species/match', queryParams, this.v2BaseUrl);
     ctx.log.debug('Matching species against a checklist', {
       name: params.name,
       checklistKey: params.checklistKey,
     });
-    return this.getJson<RawChecklistSpeciesMatch>(url, ctx);
+    return this.readMatch(url, ctx, verbose);
+  }
+
+  /** Leave room for a 50-name batch of ties to drain in seven two-second waves. */
+  private readMatch<T>(url: string, ctx: Context, verbose: boolean): Promise<T> {
+    if (!verbose) return this.getJson<T>(url, ctx, { retryDeadlineMs: 30_000 });
+    return this.tiePacer.run(
+      () =>
+        this.getJson<T>(url, ctx, {
+          maxRetries: 0,
+          timeoutMs: Math.min(this.timeoutMs, SCOPE_DIAGNOSTIC_TIMEOUT_MS),
+        }),
+      { signal: ctx.signal },
+    );
+  }
+
+  /** A second result or incomplete page cannot prove a unique source ID. */
+  getCatalogueUsages(sourceId: string, ctx: Context) {
+    const url = this.buildUrl('/species', { datasetKey: COL_XR_CHECKLIST_KEY, sourceId, limit: 2 });
+    return this.getBody(url, ctx, SPECIES_LOOKUP, (text) =>
+      catalogueUsages.parse(JSON.parse(text)),
+    );
+  }
+
+  /** HTTP 204 means no assessment. An empty 200 is a malformed response. */
+  getIucnCategory(key: number, ctx: Context) {
+    const url = this.buildUrl(`/species/${key}/iucnRedListCategory`);
+    return this.getBody(url, ctx, this.supplementOptions, (text, status) =>
+      status === 204 ? undefined : iucnCategory.parse(JSON.parse(text)),
+    );
+  }
+
+  /** One explicitly requested list page for the usage itself, including synonyms. */
+  getSpeciesRelated(
+    key: number,
+    related: RelatedList,
+    limit: number,
+    offset: number,
+    ctx: Context,
+  ) {
+    const url = this.buildUrl(`/species/${key}/${related}`, { limit, offset });
+    return this.getBody(url, ctx, SPECIES_LOOKUP, (text) =>
+      relatedSpeciesPage(related, JSON.parse(text)),
+    );
   }
 
   getSpecies(taxonKey: number, ctx: Context): Promise<RawSpeciesRecord> {
     const url = this.buildUrl(`/species/${taxonKey}`);
     ctx.log.debug('Fetching species record', { taxonKey });
-    return this.getJson<RawSpeciesRecord>(url, ctx);
+    return this.getJson<RawSpeciesRecord>(url, ctx, SPECIES_LOOKUP);
   }
 
   /**
@@ -564,7 +654,7 @@ export class GbifService {
   getSpeciesParents(taxonKey: number, ctx: Context): Promise<RawParentNode[]> {
     const url = this.buildUrl(`/species/${taxonKey}/parents`);
     ctx.log.debug('Fetching species parents', { taxonKey });
-    return this.getJson<RawParentNode[]>(url, ctx);
+    return this.getJson<RawParentNode[]>(url, ctx, SPECIES_LOOKUP);
   }
 
   getSpeciesChildren(
@@ -577,7 +667,7 @@ export class GbifService {
     if (params.offset !== undefined) queryParams.offset = params.offset;
     const url = this.buildUrl(`/species/${taxonKey}/children`, queryParams);
     ctx.log.debug('Fetching species children', { taxonKey });
-    return this.getJson<RawChildrenResponse>(url, ctx);
+    return this.getJson<RawChildrenResponse>(url, ctx, SPECIES_LOOKUP);
   }
 
   // ─── Occurrences ─────────────────────────────────────────────────────────────
@@ -618,8 +708,11 @@ export class GbifService {
     );
     const long = url.length > GET_URL_THRESHOLD;
     const post = long && occurrencePredicate(filters);
+    // Leave room for a zero-total key check or facet labels within the client deadline.
+    const retryDeadlineMs = 45_000;
     if (post) {
       return this.getJson(this.buildUrl('/occurrence/search/predicate'), ctx, {
+        retryDeadlineMs,
         occurrenceSearch: 'predicate',
         body: JSON.stringify({
           ...post,
@@ -630,7 +723,27 @@ export class GbifService {
       });
     }
     ctx.log.debug('Searching occurrences', { facet });
-    return this.getJson(url, ctx, { occurrenceSearch: long ? 'longGet' : 'get' });
+    return this.getJson(url, ctx, { retryDeadlineMs, occurrenceSearch: long ? 'longGet' : 'get' });
+  }
+
+  /** Diagnose an empty occurrence scope once per distinct key, without retrying. */
+  checkOccurrenceKeys(keys: number[] | string[], ctx: Context) {
+    return checkOccurrenceKeys(keys, ctx.signal, (key, deadline) => {
+      const url =
+        typeof key === 'number'
+          ? this.buildUrl(`/species/${key}`)
+          : this.v2BaseUrl &&
+            this.buildUrl(
+              '/species/match',
+              { checklistKey: COL_XR_CHECKLIST_KEY, usageKey: key },
+              this.v2BaseUrl,
+            );
+      if (!url) return Promise.resolve(undefined);
+      return this.labelPacer.run(
+        () => this.getJson<unknown>(url, ctx, { maxRetries: 0, deadline }),
+        { signal: deadline },
+      );
+    });
   }
 
   /**
@@ -666,29 +779,27 @@ export class GbifService {
       { ...params, ...(hasCoordinate !== undefined && { hasCoordinate }), limit: 0 },
       ctx,
     );
-    return raw.count ?? 0;
+    return searchCount(raw.count, raw.results?.length);
   }
 
-  getOccurrence(
-    occurrenceKey: number,
-    ctx: Context,
-    includeRelated = false,
-  ): Promise<RawOccurrenceRecord> {
+  getOccurrence(occurrenceKey: number, ctx: Context): Promise<RawOccurrenceRecord> {
     const url = this.buildUrl(`/occurrence/${occurrenceKey}`);
     ctx.log.debug('Fetching occurrence record', { occurrenceKey });
     // Reserve time for the optional lookup and delivery within a 60 s client deadline.
-    return this.getJson<RawOccurrenceRecord>(
-      url,
-      ctx,
-      includeRelated ? { retryDeadlineMs: 50_000 } : {},
-    );
+    return this.getJson<RawOccurrenceRecord>(url, ctx, { retryDeadlineMs: 50_000 });
+  }
+
+  /** The Darwin Core source term can be absent even on a successful lookup. */
+  async getVerbatimName(occurrenceKey: number, ctx: Context) {
+    const url = this.buildUrl(`/occurrence/${occurrenceKey}/verbatim`);
+    const response = await this.supplementaryJson(url, ctx, VERBATIM_NAME, { bestEffort: true });
+    return response && { name: response[SCIENTIFIC_NAME_TERM] ?? undefined };
   }
 
   /** Only after detail succeeds. GBIF also returns an empty list for unknown keys. */
   async getRelatedOccurrences(occurrenceKey: number, ctx: Context) {
     const url = this.buildUrl(`/occurrence/${occurrenceKey}/experimental/related`);
     const response = await this.supplementaryJson(url, ctx, relatedOccurrencesResponse, {
-      timeoutMs: Math.min(this.timeoutMs, 3_000),
       relatedOccurrenceKey: occurrenceKey,
     });
     return response?.relatedOccurrences;
@@ -800,6 +911,28 @@ export class GbifService {
     return labels;
   }
 
+  /** A GID search includes the enclosing unit itself when its level matches. */
+  searchGadmAreas(
+    params: {
+      q?: string | undefined;
+      within?: string | undefined;
+      level?: number | undefined;
+      limit: number;
+      offset: number;
+    },
+    ctx: Context,
+  ) {
+    const { q, within, level, limit, offset } = params;
+    const url = this.buildUrl('/geocode/gadm/search', {
+      q,
+      gadmGid: within,
+      gadmLevel: level,
+      limit,
+      offset,
+    });
+    return this.getBody(url, ctx, {}, (text) => gadmPage.parse(JSON.parse(text)));
+  }
+
   // ─── Datasets ─────────────────────────────────────────────────────────────────
 
   /**
@@ -811,6 +944,7 @@ export class GbifService {
   searchDatasets(
     params: {
       q?: string;
+      doi?: string;
       type?: string;
       publishingCountry?: string;
       publishingOrg?: string;
@@ -822,6 +956,7 @@ export class GbifService {
   ): Promise<RawDatasetSearchResponse> {
     const queryParams: Record<string, unknown> = {};
     if (params.q) queryParams.q = params.q;
+    if (params.doi) queryParams.doi = params.doi;
     if (params.type) queryParams.type = params.type;
     if (params.publishingCountry) queryParams.publishingCountry = params.publishingCountry;
     if (params.publishingOrg) queryParams.publishingOrg = params.publishingOrg;
@@ -855,20 +990,28 @@ export class GbifService {
    */
   getDatasetOccurrenceCount(datasetKey: string, ctx: Context): Promise<number | undefined> {
     const url = this.buildUrl('/occurrence/count', { datasetKey });
-    return this.supplementaryJson(url, ctx, z.number().int().nonnegative(), {
-      timeoutMs: RECORD_COUNT_TIMEOUT_MS,
-    });
+    return this.supplementaryJson(url, ctx, DATASET_COUNT);
   }
 
-  /** Only an unavailable service can leave a requested supplement absent. */
+  /** A missing publisher leaves the dataset itself available, including historical records. */
+  async getDatasetPublisher(key: string, ctx: Context) {
+    const url = this.buildUrl(`/organization/${encodeURIComponent(key)}`);
+    return await this.supplementaryJson(url, ctx, DATASET_PUBLISHER, { bestEffort: true });
+  }
+
+  private get supplementOptions() {
+    return { maxRetries: 0, timeoutMs: Math.min(this.timeoutMs, SUPPLEMENT_TIMEOUT_MS) };
+  }
+
+  /** An automatic publisher or verbatim lookup cannot invalidate the primary record. */
   private async supplementaryJson<T>(
     url: string,
     ctx: Context,
     schema: z.ZodType<T>,
-    opts: Pick<RequestOptions, 'timeoutMs' | 'relatedOccurrenceKey'>,
+    { bestEffort, ...opts }: { bestEffort?: true; relatedOccurrenceKey?: number } = {},
   ): Promise<T | undefined> {
     try {
-      const value = await this.getJson<unknown>(url, ctx, { maxRetries: 0, ...opts });
+      const value = await this.getJson<unknown>(url, ctx, { ...this.supplementOptions, ...opts });
       ctx.signal.throwIfAborted();
       return schema.parse(value);
     } catch (err) {
@@ -881,15 +1024,13 @@ export class GbifService {
           cause: err,
         });
       }
+      if (bestEffort && (err instanceof SyntaxError || err instanceof z.ZodError)) return;
+      if (!(err instanceof McpError)) throw err;
+      if (bestEffort && err.data?.status !== undefined) return;
       if (
-        !(
-          err instanceof McpError &&
-          [
-            JsonRpcErrorCode.ServiceUnavailable,
-            JsonRpcErrorCode.Timeout,
-            JsonRpcErrorCode.RateLimited,
-          ].includes(err.code)
-        )
+        err.code !== JsonRpcErrorCode.ServiceUnavailable &&
+        err.code !== JsonRpcErrorCode.Timeout &&
+        err.code !== JsonRpcErrorCode.RateLimited
       )
         throw err;
       ctx.log.debug('Supplementary GBIF lookup unavailable', { code: err.code });

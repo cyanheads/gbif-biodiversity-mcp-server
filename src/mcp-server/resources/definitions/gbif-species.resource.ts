@@ -8,12 +8,14 @@ import { resource, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { getGbifService } from '@/services/gbif/gbif-service.js';
 import type { RawSpeciesRecord } from '@/services/gbif/types.js';
+import { catalogueKey, catalogueKeyField } from '../../tools/species-key.js';
+import { speciesStatus, speciesStatusFields } from '../../tools/species-status.js';
 
 export const gbifSpeciesResource = resource('gbif://species/{taxonKey}', {
   name: 'gbif-species',
   title: 'GBIF Species Record',
   description:
-    'Taxon usage record from the GBIF backbone or any other checklist — classification, authorship, synonymy status, vernacular name, the source checklist (datasetKey), and the mapped backbone key (nubKey). A deleted timestamp marks a historical usage. Resolve its name with gbif_match_species before counting occurrences. The fields key and acceptedKey are taxon usage keys of that checklist. Stable URI for caching and injection as context.',
+    'Taxon usage record from the GBIF backbone or any other checklist — classification, authorship, synonymy status, vernacular name, Catalogue of Life identifier when available, GBIF’s IUCN status for current Backbone species, the source checklist (datasetKey), and the mapped backbone key (nubKey). A deleted timestamp marks a historical usage. Resolve its name with gbif_match_species before counting occurrences. The fields key and acceptedKey are taxon usage keys of that checklist. Stable URI for caching and injection as context.',
   mimeType: 'application/json',
   params: z.object({
     taxonKey: z
@@ -27,6 +29,9 @@ export const gbifSpeciesResource = resource('gbif://species/{taxonKey}', {
       .number()
       .optional()
       .describe('Taxon usage key within the source checklist; not necessarily a backbone key.'),
+    checklistTaxonKey: catalogueKeyField,
+    ...speciesStatusFields,
+    notice: z.string().optional().describe('A secondary IUCN lookup was unavailable.'),
     datasetKey: z
       .string()
       .optional()
@@ -132,6 +137,8 @@ export const gbifSpeciesResource = resource('gbif://species/{taxonKey}', {
       key: raw.key,
       deleted: raw.deleted ?? undefined,
       // As GBIF sends them: an unmapped usage has no nubKey, and none is inferred from key.
+      ...(await speciesStatus(raw, ctx)),
+      ...catalogueKey(raw),
       datasetKey: raw.datasetKey,
       nubKey: raw.nubKey,
       scientificName: raw.scientificName,

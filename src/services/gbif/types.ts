@@ -15,7 +15,7 @@ export const BACKBONE_CHECKLIST_KEY = 'd7dddbf4-2cf0-4f39-9b2a-bb099caae36c';
 
 /**
  * The Catalogue of Life eXtended Release, GBIF's primary taxonomy. Its usage
- * keys are case-sensitive strings of upper-case letters and digits (`3WSJV`,
+ * keys are case-sensitive strings (`3WSJV`, `BOLD.ACV6643`, `SH0156900.10FU`,
  * `8288`), never interchangeable with a Backbone key of the same spelling.
  */
 export const COL_XR_CHECKLIST_KEY = '7ddf754f-d193-4cc9-b351-99906754a03b';
@@ -122,12 +122,19 @@ export type RawChecklistSpeciesMatch = {
    */
   classification?: { key?: string; name?: string; rank?: string }[];
   /** Holds what v1 carries at the top level; `matchType` adds VARIANT. */
-  diagnostics?: { matchType?: string; confidence?: number; note?: string };
+  diagnostics?: {
+    matchType?: string;
+    confidence?: number;
+    note?: string;
+    alternatives?: RawChecklistSpeciesMatch[];
+  };
+  additionalStatus?: { datasetAlias?: string; statusCode?: string; sourceId?: string | null }[];
   synonym?: boolean;
 };
 
 /** Raw response from /species/{key} */
 export type RawSpeciesRecord = {
+  taxonID?: string;
   key?: number;
   deleted?: string | null;
   nubKey?: number;
@@ -202,6 +209,7 @@ export type RawSpeciesSearchResponse = {
  * where the backbone has no mapping.
  */
 export type RawParentNode = {
+  taxonID?: string;
   key?: number;
   nubKey?: number;
   datasetKey?: string;
@@ -406,11 +414,15 @@ export type License = (typeof LICENSE_VALUES)[number];
  * Biological occurrence filters accepted by GBIF occurrence search, each under the
  * name the occurrence tools take it by; `OCCURRENCE_FILTER_PARAMS` names the parameter
  * it is sent as. A member left `undefined` is not sent, so a tool can hand over its
- * parsed filter fields as-is. The four that take an array — taxonKey,
- * checklistTaxonKey, country, and basisOfRecord — send one repeated parameter per
- * member, which GBIF ORs.
+ * parsed filter fields as-is. Array filters send repeated parameters, which GBIF ORs.
  */
 export type OccurrenceFilters = {
+  q?: string | undefined;
+  verbatimScientificName?: string | undefined;
+  continent?: string | string[] | undefined;
+  lifeStage?: string | string[] | undefined;
+  sex?: string | string[] | undefined;
+  startDayOfYear?: number | string | undefined;
   taxonKey?: number | number[] | undefined;
   /**
    * Catalogue of Life keys, sent as `taxonKey`: GBIF reads `taxonKey` against the
@@ -454,6 +466,12 @@ export type OccurrenceFilters = {
 
 /** GBIF predicate key or spatial operator for each filter. A null mapping requires GET. */
 export const OCCURRENCE_FILTER_TABLE = {
+  q: 'q',
+  verbatimScientificName: 'VERBATIM_SCIENTIFIC_NAME',
+  continent: 'CONTINENT',
+  startDayOfYear: 'START_DAY_OF_YEAR',
+  lifeStage: 'LIFE_STAGE',
+  sex: 'SEX',
   taxonKey: 'TAXON_KEY',
   checklistTaxonKey: 'TAXON_KEY',
   checklistKey: 'CHECKLIST_KEY',
@@ -504,12 +522,33 @@ export const OCCURRENCE_FILTER_PARAMS = OCCURRENCE_FILTER_KEYS.map(
   (key) => [key, key === 'checklistTaxonKey' ? 'taxonKey' : key] as const,
 );
 
+/** Optional metadata from GBIF must not invalidate a usable record or link. */
+export function optionalText(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value : undefined;
+}
+
+const relatedText = z.unknown().optional().transform(optionalText);
+
 /** Experimental links carry a string gbifId inside the record and reasons beside it. */
 export const relatedOccurrencesResponse = z.object({
   relatedOccurrences: z.array(
     z
       .object({
         occurrence: z.object({
+          datasetKey: relatedText,
+          scientificName: relatedText,
+          basisOfRecord: relatedText,
+          institutionCode: relatedText,
+          collectionCode: relatedText,
+          catalogNumber: relatedText,
+          recordNumber: relatedText,
+          countryCode: relatedText,
+          year: z.int().optional().catch(undefined),
+          recordedBy: z
+            .array(z.string())
+            .optional()
+            .catch(undefined)
+            .transform((names) => (names?.length ? names.join('|') : undefined)),
           gbifId: z
             .string()
             .regex(/^[0-9]+$/)
@@ -518,7 +557,11 @@ export const relatedOccurrencesResponse = z.object({
         }),
         reasons: z.array(z.string().refine((reason) => reason.trim().length > 0)).min(1),
       })
-      .transform(({ occurrence, reasons }) => ({ key: occurrence.gbifId, reasons })),
+      .transform(({ occurrence: { gbifId, ...fields }, reasons }) => ({
+        key: gbifId,
+        reasons,
+        ...fields,
+      })),
   ),
 });
 
@@ -545,6 +588,7 @@ export type RawOccurrenceRecord = {
   speciesKey?: number;
   taxonKey?: number;
   scientificName?: string;
+  verbatimScientificName?: string;
   canonicalName?: string;
   kingdom?: string;
   phylum?: string;
@@ -692,7 +736,16 @@ export type RawDatasetRecord = {
   };
   license?: string;
   publishingOrganizationKey?: string;
+  publishingOrganizationTitle?: string;
   publishingCountry?: string;
+  homepage?: string | null;
+  additionalInfo?: string | null;
+  samplingDescription?: {
+    studyExtent?: string | null;
+    sampling?: string | null;
+    qualityControl?: string | null;
+    methodSteps?: (string | null)[] | null;
+  } | null;
   hostingOrganizationKey?: string;
   installationKey?: string;
   numConstituents?: number;
@@ -742,17 +795,12 @@ export type RawGeographicCoverage = {
   };
 };
 
-/** A `/dataset/search` row, which names the publishing organization; `/dataset/{key}` carries its key only. */
-export type RawDatasetSearchRecord = RawDatasetRecord & {
-  publishingOrganizationTitle?: string;
-};
-
 export type RawDatasetSearchResponse = {
   offset?: number;
   limit?: number;
   endOfRecords?: boolean;
   count?: number;
-  results?: RawDatasetSearchRecord[];
+  results?: RawDatasetRecord[];
 };
 
 // ─── Organizations/Publishers ─────────────────────────────────────────────────

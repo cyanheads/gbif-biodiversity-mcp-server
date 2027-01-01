@@ -7,15 +7,14 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getGbifService } from '@/services/gbif/gbif-service.js';
 import { OCCURRENCE_STATUS_VALUES } from '@/services/gbif/types.js';
-import { COUNTRY_FILTER_FORMS, countryValue, normalizeCountryFilters } from '../country-filters.js';
+import { COUNTRY_FILTER_FORMS, countryValue } from '../country-filters.js';
+import { occurrenceQueryNotices } from '../occurrence-query-notices.js';
 import {
   basisOfRecordFilter,
   countryFilter,
   exactCoordinateMatchNotice,
   IUCN_CATEGORY_NOTICE,
   occurrenceFilters,
-  occurrenceFilterViolation,
-  occurrenceNoMatchNotices,
   occurrenceScope,
   occurrenceScopeSchema,
   occurrenceStatusNotice,
@@ -24,13 +23,15 @@ import {
   sharedOccurrenceFilterFields,
   TAXON_KEY_LIMIT,
   taxonKeyFilter,
+  validateOccurrenceFilters,
 } from '../utils.js';
 
 export const gbifCountOccurrences = tool('gbif_count_occurrences', {
   title: 'Count Occurrences',
   description:
-    'Count occurrences matching a taxon + location filter without fetching records. Use for quick totals ("how many Aves records in Sweden?") or before deciding whether to paginate a full search. Accepts taxonKey (or checklistTaxonKey with checklistKey, for a Catalogue of Life key), country, publishingCountry, stateProvince, gadmGid, scientificName, spatial ranges, geometry, and geoDistance (a radius around a point; all intersected), elevation and depth ranges, year, month or a month range, eventDate (a date or date range), basisOfRecord, hasCoordinate (alias isGeoreferenced), hasGeospatialIssue, isInCluster, coordinateUncertaintyInMeters, datasetKey, publishingOrg, catalogNumber, institutionCode, recordedBy, mediaType, typeStatus, establishmentMeans, license, occurrenceStatus, and iucnRedListCategory. country, basisOfRecord, taxonKey, checklistTaxonKey, mediaType, typeStatus, establishmentMeans, license, and iucnRedListCategory each take one value or an array: values within one filter are OR-ed, and different filters still intersect, except that GBIF unions a taxon key with scientificName. Counts sightings only by default, matching gbif_search_occurrences — GBIF also indexes absence records, and for some taxa they are the overwhelming majority. A count above 100,001 is the signal to partition rather than page: gbif_search_occurrences cannot reach past that offset, so split the query by DATASET_KEY via gbif_occurrence_facets and search each dataset separately.',
+    'Count occurrences matching a taxon + location filter without fetching records. Use for quick totals ("how many Aves records in Sweden?") or before deciding whether to paginate a full search. Accepts taxonKey (or checklistTaxonKey with checklistKey, for a Catalogue of Life key), country, publishingCountry, stateProvince, q (full text), verbatimScientificName, continent, startDayOfYear, lifeStage, sex, gadmGid, scientificName, spatial ranges, geometry, and geoDistance (a radius around a point; all intersected), elevation and depth ranges, year, month or a month range, eventDate (a date or date range), basisOfRecord, hasCoordinate (alias isGeoreferenced), hasGeospatialIssue, isInCluster, coordinateUncertaintyInMeters, datasetKey, publishingOrg, catalogNumber, institutionCode, recordedBy, mediaType, typeStatus, establishmentMeans, license, occurrenceStatus, and iucnRedListCategory. country, continent, lifeStage, sex, basisOfRecord, taxonKey, checklistTaxonKey, mediaType, typeStatus, establishmentMeans, license, and iucnRedListCategory each take one value or an array: values within one filter are OR-ed, and different filters still intersect, except that GBIF unions a taxon key with scientificName. Counts sightings only by default, matching gbif_search_occurrences — GBIF also indexes absence records, and for some taxa they are the overwhelming majority. A count above 100,001 is the signal to partition rather than page: gbif_search_occurrences cannot reach past that offset, so split the query by DATASET_KEY via gbif_occurrence_facets and search each dataset separately.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
+  inputAliases: { query: 'q' },
   input: z.object({
     scientificName: z
       .string()
@@ -74,7 +75,7 @@ export const gbifCountOccurrences = tool('gbif_count_occurrences', {
       .string()
       .optional()
       .describe(
-        'State, province, or first-level administrative division, matched as a verbatim string — exact and case-sensitive. GBIF stores what each dataset recorded without normalizing it, so there is no vocabulary to guess from: "England", "England - Greater London", and "Greater London" are three distinct values, and "england" is none of them. Take one from a STATE_PROVINCE facet on gbif_occurrence_facets scoped the same way and pass it back unchanged — an unmatched value counts zero rather than erroring. An empty string leaves this filter unset. Whitespace alone is invalid.',
+        'State, province, or first-level administrative division, matched as a verbatim string — exact and case-sensitive. GBIF stores what each dataset recorded without normalizing it, so there is no vocabulary to guess from: "England", "England - Greater London", and "Greater London" are three distinct values, and "england" can select different records. Take one from a STATE_PROVINCE facet on gbif_occurrence_facets scoped the same way and pass it back unchanged — an unmatched value counts zero rather than erroring. An empty string leaves this filter unset. Whitespace alone is invalid.',
       ),
     isGeoreferenced: z
       .boolean()
@@ -112,7 +113,7 @@ export const gbifCountOccurrences = tool('gbif_count_occurrences', {
       .string()
       .optional()
       .describe(
-        'Guidance when a country was normalized, iucnRedListCategory was applied, or the count is zero under a scientificName or an exact-match stateProvince, gadmGid, or recordedBy filter, a decimalLatitude, decimalLongitude, coordinateUncertaintyInMeters, elevation, or depth without a comma matched only that exact value, the count is larger than gbif_search_occurrences can page to, or a presence/absence filter narrowed it. Absent when none applies.',
+        'Guidance when q has multiple terms, a zero-total lookup finds an unknown or foreign key among the first ten distinct keys, or when a country was normalized, iucnRedListCategory was applied, or the count is zero under a scientificName or an exact-match stateProvince, gadmGid, or recordedBy filter, a decimalLatitude, decimalLongitude, coordinateUncertaintyInMeters, elevation, or depth without a comma matched only that exact value, the count is larger than gbif_search_occurrences can page to, or a presence/absence filter narrowed it. Absent when none applies.',
       ),
   },
 
@@ -122,9 +123,9 @@ export const gbifCountOccurrences = tool('gbif_count_occurrences', {
     {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.InvalidParams,
-      when: 'A string filter contains only whitespace or a country, typeStatus, establishmentMeans, or checklistTaxonKey array contains a blank member, hasCoordinate conflicts with isGeoreferenced, decimalLatitude, decimalLongitude, coordinateUncertaintyInMeters, elevation, depth, year, month, or eventDate is a bare "*", coordinateUncertaintyInMeters, year, month, elevation, or depth has whitespace between a "*" end and the comma, geoDistance is not latitude,longitude,distance with the distance in a lowercase km or m unit, datasetKey or publishingOrg is not an 8-4-4-4-12 hex UUID, gadmGid holds a character other than an uppercase letter, digit, dot, or underscore, a checklistTaxonKey key holds a character other than an uppercase letter or digit, taxonKey was supplied under checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b or checklistTaxonKey without it, a typeStatus or establishmentMeans value names no concept in its GBIF vocabulary, country or publishingCountry names no country in the GBIF vocabulary, or GBIF rejected another filter value as malformed.',
+      when: 'A string filter contains only whitespace or a country, continent, lifeStage, sex, typeStatus, establishmentMeans, or checklistTaxonKey array contains a blank member, hasCoordinate conflicts with isGeoreferenced, decimalLatitude, decimalLongitude, coordinateUncertaintyInMeters, elevation, depth, year, month, or eventDate is a bare "*", coordinateUncertaintyInMeters, year, month, elevation, or depth has whitespace between a "*" end and the comma, geoDistance is not latitude,longitude,distance with the distance in a lowercase km or m unit, datasetKey or publishingOrg is not an 8-4-4-4-12 hex UUID, gadmGid holds a character other than an uppercase letter, digit, dot, or underscore, an invalid checklistTaxonKey, an invalid startDayOfYear, taxonKey was supplied under checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b or checklistTaxonKey without it, a continent, lifeStage, sex, typeStatus or establishmentMeans value names no concept in its GBIF vocabulary, country or publishingCountry names no country in the GBIF vocabulary, or GBIF rejected another filter value as malformed.',
       recovery:
-        'To skip a text filter, omit it or send an empty string. Supply hasCoordinate or its alias isGeoreferenced alone, or both with equal values. Otherwise correct the named filter: geometry is a closed WKT ring in longitude latitude order, geoDistance is latitude,longitude,distance with the distance ending in km or m ("38.17,-3.95,25km"), ranges are "min,max", where "*" may stand for an open end, written with no whitespace between the "*" and the comma ("*,1990"), but never for the whole value, datasetKey is a UUID from gbif_search_datasets, publishingOrg is an organization UUID from gbif_search_publishers, gadmGid is an uppercase GADM GID such as ESP.1_1 from a GADM_LEVEL_0_GID through GADM_LEVEL_3_GID facet or the gadm field of gbif_get_occurrence, taxonKey takes a Backbone key and checklistTaxonKey a Catalogue of Life key such as 3WSJV from gbif_match_species, the second only with checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b and the first only without it, each typeStatus and establishmentMeans value must be a concept the message lists, and country and publishingCountry take a GBIF code, exact title, or enum name, ignoring case. Take a canonical code from a COUNTRY or PUBLISHING_COUNTRY facet on gbif_occurrence_facets.',
+        'To skip a text filter, omit it or send an empty string. Supply hasCoordinate or its alias isGeoreferenced alone, or both with equal values. Otherwise correct the named filter: geometry is a closed WKT ring in longitude latitude order, geoDistance is latitude,longitude,distance with the distance ending in km or m ("38.17,-3.95,25km"), ranges are "min,max", where "*" may stand for an open end, written with no whitespace between the "*" and the comma ("*,1990"), but never for the whole value, datasetKey is a UUID from gbif_search_datasets, publishingOrg is an organization UUID from gbif_search_publishers, gadmGid is an uppercase GADM GID from gbif_search_gadm_areas or a value such as ESP.1_1 from a GADM_LEVEL_0_GID through GADM_LEVEL_3_GID facet or the gadm field of gbif_get_occurrence, taxonKey takes a Backbone key and checklistTaxonKey a Catalogue of Life key such as 3WSJV, BOLD.ACV6643 or SH0156900.10FU from gbif_match_species, the second only with checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b and the first with the Backbone or no checklistKey, and startDayOfYear takes days 1–366 or an ordered range. For continent, sex, lifeStage, typeStatus and establishmentMeans use a code or concept the message lists. For country and publishingCountry use GBIF codes, titles, or enum names. Codes ignore outer spaces and case. Titles and enum names also ignore accents, spaces, hyphens, periods, apostrophes and underscores. Take a canonical code from a COUNTRY or PUBLISHING_COUNTRY facet on gbif_occurrence_facets.',
     },
   ],
 
@@ -135,10 +136,7 @@ export const gbifCountOccurrences = tool('gbif_count_occurrences', {
       country: input.country,
     });
 
-    const violation = occurrenceFilterViolation(input);
-    if (violation) throw ctx.fail('invalid_filter', violation);
-
-    const { notices: countryNotices, ...countries } = normalizeCountryFilters(input, (message) =>
+    const { notices: countryNotices, ...countries } = validateOccurrenceFilters(input, (message) =>
       ctx.fail('invalid_filter', message),
     );
     input = { ...input, ...countries };
@@ -161,7 +159,7 @@ export const gbifCountOccurrences = tool('gbif_count_occurrences', {
     const notice = [
       ...countryNotices,
       input.iucnRedListCategory && IUCN_CATEGORY_NOTICE,
-      ...occurrenceNoMatchNotices(input, count),
+      ...(await occurrenceQueryNotices(input, count, ctx)),
       exactCoordinateMatchNotice(input),
       overPaginationCapNotice(count),
       occurrenceStatusNotice(input.occurrenceStatus),

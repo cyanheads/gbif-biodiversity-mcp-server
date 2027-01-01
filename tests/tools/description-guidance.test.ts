@@ -103,17 +103,15 @@ describe('individual tool guidance', () => {
     for (const text of ['misspelling', 'wrong rank', 'shared across kingdoms'])
       expect(when).toContain(text);
   });
-  /**
-   * #100 — `/organization` parses alpha-2 and alpha-3 codes and GBIF's own enum name for
-   * a country ("Sweden", "United Kingdom", "UNITED_KINGDOM"), and answers HTTP 400 to any
-   * other name ("Britain", "UK") or a numeric code, so the recovery cannot reject country
-   * names wholesale.
-   */
-  it('keeps the gbif_search_publishers country recovery true of what /organization parses', () => {
+  it('distinguishes dataset DOI lookup from metadata text search', () => {
+    expect(gbifSearchDatasets.input.shape.q.description).toContain('doi');
+    expect(gbifSearchDatasets.description).toContain('where observations were made');
+  });
+  it('describes publisher country normalization and the registry code forms', () => {
     const recovery =
       gbifSearchPublishers.errors?.find((e) => e.reason === 'invalid_filter')?.recovery ?? '';
     expect(recovery).not.toMatch(/country name is not accepted/i);
-    for (const text of ['alpha-2', 'alpha-3', 'UNITED_KINGDOM', 'Britain'])
+    for (const text of ['alpha-2', 'alpha-3', 'UNITED_KINGDOM', 'Britain', 'accents', 'periods'])
       expect(recovery).toContain(text);
   });
 });

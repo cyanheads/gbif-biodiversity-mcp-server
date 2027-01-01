@@ -160,6 +160,10 @@ describe('dataset metadata contract', () => {
           return Promise.resolve(
             new Response(JSON.stringify({ key, numRecords: 3, publishingOrganizationKey: org })),
           );
+        if (url.pathname === `/v1/organization/${org}`)
+          return Promise.resolve(
+            Response.json({ key: org, title: 'iNaturalist.org', country: 'US' }),
+          );
         if (url.pathname === '/v1/dataset/search') {
           searches.push(url.searchParams);
           const rows =
@@ -183,6 +187,8 @@ describe('dataset metadata contract', () => {
     const detail = await runToolContract(gbifGetDataset, { datasetKey: key });
     const returnedKey = detail.structuredContent?.publishingOrganizationKey as string;
     expect(returnedKey).toBe(org);
+    expect(detail.structuredContent?.publishingOrganizationTitle).toBe('iNaturalist.org');
+    expect(detail.structuredContent?.publishingCountry).toBe('US');
 
     const search = await runToolContract(gbifSearchDatasets, { publishingOrg: returnedKey });
     expect(search.isError).not.toBe(true);

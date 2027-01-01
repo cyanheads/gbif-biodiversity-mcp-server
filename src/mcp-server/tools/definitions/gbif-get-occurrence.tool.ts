@@ -6,11 +6,17 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { getGbifService } from '@/services/gbif/gbif-service.js';
-import type { RawGadm, RawGadmLevel, RawOccurrenceRecord } from '@/services/gbif/types.js';
+import {
+  optionalText,
+  type RawGadm,
+  type RawGadmLevel,
+  type RawOccurrenceRecord,
+} from '@/services/gbif/types.js';
 import {
   checklistTaxon,
   checklistTaxonSchema,
   formatChecklistTaxon,
+  formatOccurrenceNames,
   mediaLinks,
   mediaReferenceSchema,
 } from '../occurrence-projections.js';
@@ -63,7 +69,7 @@ export const gbifGetOccurrence = tool('gbif_get_occurrence', {
       .boolean()
       .default(false)
       .describe(
-        'Fetch related occurrence keys and GBIF’s reasons in one additional request. Defaults to false.',
+        'Fetch related occurrence keys, GBIF’s reasons and available specimen and dataset details in one additional request. Defaults to false.',
       ),
   }),
   output: z.object({
@@ -90,11 +96,26 @@ export const gbifGetOccurrence = tool('gbif_get_occurrence', {
     checklistTaxon: checklistTaxonSchema
       .optional()
       .describe(
-        'Catalogue of Life interpretation when supplied by GBIF. Top-level taxon fields remain Backbone values.',
+        'Catalogue of Life interpretation when supplied by GBIF. Top-level taxonKey and scientificName remain Backbone values.',
       ),
     taxonKey: z.number().optional().describe('Backbone taxon key.'),
     scientificName: z.string().optional().describe('Backbone scientific name on this record.'),
-    canonicalName: z.string().optional().describe('Backbone canonical name without authorship.'),
+    canonicalName: z
+      .string()
+      .optional()
+      .describe(
+        'GBIF canonical name, which can reflect the supplied identification rather than the Backbone match.',
+      ),
+    verbatimScientificName: z
+      .string()
+      .optional()
+      .describe(
+        'GBIF rendering of the supplied name, which can differ from the indexed spelling. If absent on a higher-rank, fuzzy or unmatched record, one lookup tries the original Darwin Core scientificName.',
+      ),
+    verbatimNameNotice: z
+      .string()
+      .optional()
+      .describe('Why the original scientific name could not be checked.'),
     kingdom: z.string().optional().describe('Backbone kingdom classification.'),
     kingdomKey: z
       .number()
@@ -318,6 +339,30 @@ export const gbifGetOccurrence = tool('gbif_get_occurrence', {
             reasons: z
               .array(z.string())
               .describe('Reasons for the candidate link in GBIF order and spelling.'),
+            datasetKey: z.string().optional().describe('Dataset UUID of the candidate record.'),
+            scientificName: z
+              .string()
+              .optional()
+              .describe(
+                'Name on the link. The Backbone scientificName on the detail record may differ.',
+              ),
+            basisOfRecord: z
+              .string()
+              .optional()
+              .describe('How the linked occurrence was recorded.'),
+            institutionCode: z
+              .string()
+              .optional()
+              .describe('Code of the institution holding the specimen.'),
+            collectionCode: z.string().optional().describe('Collection holding the specimen.'),
+            catalogNumber: z.string().optional().describe('Catalog number in that collection.'),
+            recordNumber: z.string().optional().describe('Number assigned by the collector.'),
+            recordedBy: z.string().optional().describe('Collectors in GBIF order separated by |.'),
+            countryCode: z
+              .string()
+              .optional()
+              .describe('Country where the occurrence was recorded.'),
+            year: z.int().optional().describe('Year of the linked occurrence.'),
           })
           .describe('A candidate relationship from the experimental GBIF lookup.'),
       )
@@ -379,9 +424,7 @@ export const gbifGetOccurrence = tool('gbif_get_occurrence', {
     let raw: RawOccurrenceRecord;
     const service = getGbifService();
     try {
-      raw = input.includeRelated
-        ? await service.getOccurrence(input.occurrenceKey, ctx, true)
-        : await service.getOccurrence(input.occurrenceKey, ctx);
+      raw = await service.getOccurrence(input.occurrenceKey, ctx);
     } catch (err) {
       if (err instanceof McpError && err.code === -32001) {
         throw ctx.fail('not_found', `Occurrence key ${input.occurrenceKey} not found in GBIF.`);
@@ -393,9 +436,20 @@ export const gbifGetOccurrence = tool('gbif_get_occurrence', {
       throw ctx.fail('not_found', `Occurrence key ${input.occurrenceKey} not found in GBIF.`);
     }
 
-    const relatedOccurrences = input.includeRelated
-      ? await service.getRelatedOccurrences(input.occurrenceKey, ctx)
-      : undefined;
+    const verbatimScientificName = optionalText(raw.verbatimScientificName);
+    const needsName =
+      verbatimScientificName === undefined &&
+      raw.issues?.some(
+        (issue) =>
+          issue === 'TAXON_MATCH_HIGHERRANK' ||
+          issue === 'TAXON_MATCH_FUZZY' ||
+          issue === 'TAXON_MATCH_NONE',
+      );
+    const [relatedOccurrences, source] = await Promise.all([
+      input.includeRelated ? service.getRelatedOccurrences(input.occurrenceKey, ctx) : undefined,
+      needsName ? service.getVerbatimName(input.occurrenceKey, ctx) : undefined,
+    ]);
+    ctx.signal.throwIfAborted();
     return {
       key: raw.key,
       ...(relatedOccurrences && { relatedOccurrences }),
@@ -411,7 +465,13 @@ export const gbifGetOccurrence = tool('gbif_get_occurrence', {
       taxonKey: raw.taxonKey,
       checklistTaxon: checklistTaxon(raw),
       scientificName: raw.scientificName,
-      canonicalName: raw.canonicalName,
+      canonicalName: raw.canonicalName ?? undefined,
+      verbatimScientificName: verbatimScientificName ?? optionalText(source?.name),
+      ...(needsName &&
+        !source && {
+          verbatimNameNotice:
+            'GBIF could not supply the verbatim record. Retry later to check the original scientific name.',
+        }),
       kingdom: raw.kingdom,
       kingdomKey: raw.kingdomKey,
       phylum: raw.phylum,
@@ -492,13 +552,8 @@ export const gbifGetOccurrence = tool('gbif_get_occurrence', {
   },
 
   format: (result) => {
-    const lines: string[] = [];
-    const canonical = result.canonicalName ?? result.scientificName ?? 'Unknown taxon';
-    const sci =
-      result.scientificName && result.scientificName !== canonical
-        ? ` [${result.scientificName}]`
-        : '';
-    lines.push(`## ${canonical}${sci}`);
+    const lines = [formatOccurrenceNames(result)];
+    if (result.verbatimNameNotice) lines.push(result.verbatimNameNotice);
     if (result.key != null) lines.push(`**Occurrence key:** ${result.key}`);
     if (result.taxonKey != null) lines.push(`**Taxon key:** ${result.taxonKey}`);
     if (result.acceptedScientificName)
@@ -624,11 +679,18 @@ export const gbifGetOccurrence = tool('gbif_get_occurrence', {
     if (result.isInCluster != null) lines.push(`**In cluster:** ${result.isInCluster}`);
     if (result.relatedOccurrences) {
       lines.push(`**Related occurrences:** ${result.relatedOccurrences.length} candidate links`);
-      for (const { key, reasons } of result.relatedOccurrences) {
+      for (const { key, reasons, ...fields } of result.relatedOccurrences) {
         const labels = reasons.map((reason) =>
           /^[A-Za-z0-9_]+$/.test(reason) ? `\`${reason}\`` : escapeMarkdownText(reason),
         );
-        lines.push(`  - ${key} — ${labels.join(', ')}`);
+        const details = Object.entries(fields).flatMap(([field, value]) =>
+          value === undefined
+            ? []
+            : [
+                `${field} ${field === 'basisOfRecord' && /^[A-Z_]+$/.test(String(value)) ? value : escapeMarkdownText(String(value))}`,
+              ],
+        );
+        lines.push(`  - ${key} — ${[labels.join(', '), ...details].join(' · ')}`);
       }
       lines.push('');
     }

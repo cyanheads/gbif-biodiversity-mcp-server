@@ -15,7 +15,7 @@ export const countryValue = z
 
 /** Accepted vocabulary for country and publishingCountry filter descriptions. */
 export const COUNTRY_FILTER_FORMS =
-  'Accepts a GBIF alpha-2 code, alpha-3 code, exact country title, or exact enum name, ignoring case. GBIF receives the uppercase alpha-2 code.';
+  'Accepts a GBIF alpha-2 or alpha-3 code, title or enum name in any letter case. Names ignore accents, spaces, underscores, hyphens, periods and apostrophes. GBIF receives the uppercase alpha-2 code.';
 
 /** Resolve the supplied country fields and record which values were normalized. */
 export function normalizeCountryFilters(
@@ -24,10 +24,11 @@ export function normalizeCountryFilters(
 ) {
   const notices: string[] = [];
   const resolve = (value: string, field: string): string => {
-    const code = COUNTRY_ALIASES.get(value.toLowerCase());
+    const key = value.trim().toLowerCase();
+    const code = CODES.get(key) ?? NAMES.get(foldName(key));
     if (!code) {
       throw fail(
-        `${field} ${JSON.stringify(value)} does not name a GBIF country. Use an alpha-2 code such as RO, an alpha-3 code such as ROU, or an exact GBIF country name such as Romania. Omit the field to leave it unfiltered.`,
+        `${field} ${JSON.stringify(value)} does not name a GBIF country. Use an alpha-2 code such as RO, an alpha-3 code such as ROU, or a GBIF country name such as Romania. Omit the field to leave it unfiltered.`,
       );
     }
     if (code !== value) notices.push(`Normalized ${field} to ${code}.`);
@@ -311,10 +312,25 @@ const COUNTRIES = [
   ['ZM', 'ZMB', 'Zambia', 'ZAMBIA'],
   ['ZW', 'ZWE', 'Zimbabwe', 'ZIMBABWE'],
   ['ZZ', 'ZZZ', 'unknown or invalid', 'UNKNOWN'],
-] satisfies [code: string, ...aliases: string[]][];
+] satisfies [code: string, alpha3: string, title: string, enumName: string][];
 
-const COUNTRY_ALIASES = new Map(
-  COUNTRIES.flatMap(([code, ...aliases]) =>
-    [code, ...aliases].map((alias) => [alias.toLowerCase(), code] as const),
-  ),
-);
+/** Fold names separately so punctuation in a code such as U.S. cannot turn it into US. */
+function foldName(name: string): string {
+  return name
+    .replace(/[\p{M}\s_.'‘’-]/gu, '')
+    .normalize('NFD')
+    .replace(/\p{M}/gu, '');
+}
+
+const CODES = new Map<string, string>();
+const NAMES = new Map<string, string>();
+for (const [code, alpha3, title, enumName] of COUNTRIES) {
+  CODES.set(code.toLowerCase(), code);
+  CODES.set(alpha3.toLowerCase(), code);
+  for (const name of [title, enumName]) {
+    const key = foldName(name.toLowerCase());
+    const previous = NAMES.get(key);
+    if (previous && previous !== code) throw new Error(`Conflicting GBIF country name ${name}`);
+    NAMES.set(key, code);
+  }
+}

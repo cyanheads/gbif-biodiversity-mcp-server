@@ -6,6 +6,8 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getGbifService } from '@/services/gbif/gbif-service.js';
+import { searchCount } from '@/services/gbif/search-count.js';
+import { COUNTRY_FILTER_FORMS, countryValue, normalizeCountryFilters } from '../country-filters.js';
 import { clampReadLimit, readLimitSchema } from '../read-limits.js';
 import { blankTextFilterViolation, escapeMarkdownText, omitEmptyFilters } from '../utils.js';
 
@@ -35,6 +37,7 @@ export const gbifSearchPublishers = tool('gbif_search_publishers', {
     'publishingOrg is the usual chain: most organizations publish through an installation ' +
     'someone else runs, so hostingOrg matches nothing for them.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
+  inputAliases: { query: 'q' },
   input: z.object({
     q: z
       .string()
@@ -42,11 +45,10 @@ export const gbifSearchPublishers = tool('gbif_search_publishers', {
       .describe(
         'Name fragment to search for. Matches organization names. An empty string leaves this filter unset. Whitespace alone is invalid.',
       ),
-    country: z
-      .string()
+    country: countryValue
       .optional()
       .describe(
-        'ISO 3166-1 country code. The registry accepts alpha-2 ("GB"), alpha-3 ("GBR") and GBIF enum names ("UNITED_KINGDOM") in any letter case. An empty string searches every country. Whitespace alone is invalid.',
+        `Country of the publishing organization. ${COUNTRY_FILTER_FORMS} An empty string searches every country. Whitespace alone is invalid.`,
       ),
     limit: readLimitSchema(z.number().int().min(1), 1000)
       .default(20)
@@ -83,7 +85,7 @@ export const gbifSearchPublishers = tool('gbif_search_publishers', {
       .string()
       .optional()
       .describe(
-        'Guidance when results are empty, paging overshot, or an oversized read limit was clamped. Absent when none applies.',
+        'Guidance when the country was normalized, results are empty, paging overshot, or an oversized read limit was clamped. Absent when none applies.',
       ),
   },
 
@@ -91,9 +93,8 @@ export const gbifSearchPublishers = tool('gbif_search_publishers', {
     {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.InvalidParams,
-      when: 'q or country contains only whitespace, or GBIF could not parse the country value.',
-      recovery:
-        'To skip a text filter, omit it or send an empty string. Supply country as an ISO 3166-1 alpha-2 code such as US, GB, or SE. GBIF also parses the alpha-3 code (GBR) and its own enum name for a country (UNITED_KINGDOM, or United Kingdom), but no other name: Britain, UK, and numeric codes fail.',
+      when: 'q or country contains only whitespace, the country is unknown, or GBIF rejected a filter.',
+      recovery: `To skip a text filter, omit it or send an empty string. ${COUNTRY_FILTER_FORMS} For example, use GB, GBR, UNITED_KINGDOM or United Kingdom instead of Britain or UK.`,
     },
   ],
 
@@ -104,10 +105,13 @@ export const gbifSearchPublishers = tool('gbif_search_publishers', {
     const violation = blankTextFilterViolation({ q: input.q });
     if (violation) throw ctx.fail('invalid_filter', violation);
 
+    const { country, notices } = normalizeCountryFilters({ country: input.country }, (message) =>
+      ctx.fail('invalid_filter', message),
+    );
     const raw = await getGbifService().searchPublishers(
       {
         ...(input.q !== undefined && { q: input.q }),
-        ...(input.country !== undefined && { country: input.country }),
+        ...(typeof country === 'string' && { country }),
         limit: input.limit,
         offset: input.offset,
       },
@@ -121,14 +125,14 @@ export const gbifSearchPublishers = tool('gbif_search_publishers', {
       city: r.city,
     }));
 
-    const totalCount = raw.count ?? 0;
+    const totalCount = searchCount(raw.count, publishers.length);
     const offset = raw.offset ?? input.offset;
     const limit = raw.limit ?? input.limit;
     const endOfRecords = raw.endOfRecords ?? true;
 
     ctx.enrich({ totalCount, offset, limit, endOfRecords });
     const notice = buildNotice({ totalCount, publisherCount: publishers.length, offset });
-    const combinedNotice = [clamp.notice, notice].filter(Boolean).join(' ');
+    const combinedNotice = [clamp.notice, ...notices, notice].filter(Boolean).join(' ');
     if (combinedNotice) ctx.enrich.notice(combinedNotice);
 
     return { publishers };

@@ -7,23 +7,26 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { getGbifService } from '@/services/gbif/gbif-service.js';
 import type { RawParentNode } from '@/services/gbif/types.js';
+import {
+  catalogueKey,
+  catalogueKeyField,
+  oneUsageKey,
+  resolveUsageKey,
+  usageKeyFields,
+} from '../species-key.js';
 import { escapeMarkdownText } from '../utils.js';
 
 export const gbifGetSpeciesClassification = tool('gbif_get_species_classification', {
   title: 'Get Species Classification',
   description:
-    "Return the parent chain for a taxon — from kingdom (or domain) down to the immediate parent of the queried taxon — as an ordered array. Each entry has its rank, canonical name, taxon usage key, checklist, and backbone mapping. The array is returned root-first (kingdom → phylum → class → … → immediate parent of the queried taxon); the chain excludes the queried taxon and carries no deletion marker. Call gbif_get_species to check whether a usage is historical. The chain is read in the queried taxon's own checklist: datasetKey names it, each key is a taxon usage key there, and nubKey is the mapped backbone key the occurrence tools take, absent where the backbone has no mapping. Useful for building taxonomic trees or understanding placement without walking the checklist level by level.",
+    "Return the parent chain for a taxon — from the root down to the immediate parent of the queried taxon — as an ordered array. Each entry has its rank, canonical name, taxon usage key, checklist, and backbone mapping. Supply taxonKey or a Catalogue of Life checklistTaxonKey. The chain excludes the queried taxon and carries no deletion marker. Call gbif_get_species to check whether a usage is historical. The chain is read in the queried taxon's own checklist: datasetKey names it, each key is a taxon usage key there, and nubKey is the mapped backbone key the occurrence tools take, absent where the backbone has no mapping. Useful for building taxonomic trees or understanding placement without walking the checklist level by level.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
-  input: z.object({
-    // 0 is the backbone kingdom incertae sedis; no negative key names a taxon.
-    taxonKey: z
-      .number()
-      .int()
-      .nonnegative()
-      .describe(
-        'GBIF taxon key: a backbone key from gbif_match_species, or a taxon usage key of any checklist, such as key from gbif_search_species.',
-      ),
-  }),
+  input: z
+    .object({
+      ...usageKeyFields,
+    })
+    .strict()
+    .refine(oneUsageKey, 'Supply exactly one of taxonKey or a nonblank checklistTaxonKey.'),
   output: z.object({
     classification: z
       .array(
@@ -35,6 +38,7 @@ export const gbifGetSpeciesClassification = tool('gbif_get_species_classificatio
               .describe(
                 'Taxon usage key within the source checklist; not necessarily a backbone key.',
               ),
+            checklistTaxonKey: catalogueKeyField,
             datasetKey: z
               .string()
               .optional()
@@ -52,8 +56,7 @@ export const gbifGetSpeciesClassification = tool('gbif_get_species_classificatio
           .describe('A single rank entry in the classification chain.'),
       )
       .describe(
-        'Classification chain ordered from root (kingdom) to the immediate parent of the queried taxon. ' +
-          'The queried taxon itself is not included — call gbif_get_species for its own record.',
+        'Classification ordered from the checklist root to the immediate parent. Call gbif_get_species for the queried taxon itself.',
       ),
   }),
 
@@ -71,8 +74,9 @@ export const gbifGetSpeciesClassification = tool('gbif_get_species_classificatio
     {
       reason: 'not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'No GBIF checklist has a taxon usage with this taxonKey.',
-      recovery: 'Use gbif_match_species to resolve a name to a valid backbone taxon key.',
+      when: 'No usage matches the numeric taxonKey or the exact Catalogue of Life checklistTaxonKey.',
+      recovery:
+        'Use gbif_search_species to find a numeric usage key, or check the exact case of checklistTaxonKey.',
     },
     {
       reason: 'invalid_filter',
@@ -85,12 +89,13 @@ export const gbifGetSpeciesClassification = tool('gbif_get_species_classificatio
   ],
 
   async handler(input, ctx) {
-    ctx.log.info('Fetching species classification', { taxonKey: input.taxonKey });
-    const notFoundMessage = `Taxon key ${input.taxonKey} not found in GBIF: no checklist has a taxon usage with that key.`;
+    const taxonKey = await resolveUsageKey(input, ctx);
+    ctx.log.info('Fetching species classification', { taxonKey });
+    const notFoundMessage = `Taxon key ${taxonKey} not found in GBIF: no checklist has a taxon usage with that key.`;
 
     let raw: RawParentNode[];
     try {
-      raw = await getGbifService().getSpeciesParents(input.taxonKey, ctx);
+      raw = await getGbifService().getSpeciesParents(taxonKey, ctx);
     } catch (err) {
       if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
         throw ctx.fail('not_found', notFoundMessage);
@@ -106,7 +111,7 @@ export const gbifGetSpeciesClassification = tool('gbif_get_species_classificatio
     // When empty, verify the taxon exists to distinguish the two cases.
     if (raw.length === 0) {
       try {
-        await getGbifService().getSpecies(input.taxonKey, ctx);
+        await getGbifService().getSpecies(taxonKey, ctx);
       } catch (err) {
         if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
           throw ctx.fail('not_found', notFoundMessage);
@@ -117,13 +122,14 @@ export const gbifGetSpeciesClassification = tool('gbif_get_species_classificatio
       // taxon (issue #7) — say so, rather than returning a bare [] that reads the same
       // as a lookup that found nothing.
       ctx.enrich.notice(
-        `Taxon ${input.taxonKey} sits at the root of its checklist and has no parent ranks, so the chain is empty rather than missing. Use gbif_get_species for its own record, or gbif_get_species_children to walk downward.`,
+        `Taxon ${taxonKey} sits at the root of its checklist and has no parent ranks, so the chain is empty rather than missing. Use gbif_get_species for its own record, or gbif_get_species_children to walk downward.`,
       );
     }
 
     const classification = raw.map((node) => ({
       key: node.key,
       // As GBIF sends them: an unmapped usage has no nubKey, and none is inferred from key.
+      ...catalogueKey(node),
       datasetKey: node.datasetKey,
       nubKey: node.nubKey,
       rank: node.rank,
@@ -143,6 +149,8 @@ export const gbifGetSpeciesClassification = tool('gbif_get_species_classificatio
       // Keys tested with `!= null`, never truthiness: key 0 is the backbone kingdom incertae sedis.
       const keys = [
         node.key != null && `Taxon usage key: ${node.key}`,
+        node.checklistTaxonKey &&
+          `Checklist taxon key: ${escapeMarkdownText(node.checklistTaxonKey)}`,
         node.datasetKey != null && `Dataset key: ${node.datasetKey}`,
         node.nubKey != null && `Backbone key: ${node.nubKey}`,
       ].filter(Boolean);

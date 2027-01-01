@@ -8,6 +8,7 @@ import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { gbifSpeciesResource } from '@/mcp-server/resources/definitions/gbif-species.resource.js';
 import { gbifSearchSpecies } from '@/mcp-server/tools/definitions/gbif-search-species.tool.js';
+import { BACKBONE_CHECKLIST_KEY, COL_XR_CHECKLIST_KEY } from '@/services/gbif/types.js';
 import { required } from '../helpers/tool-contract.js';
 import { callWorker } from '../helpers/worker-request.js';
 
@@ -33,10 +34,14 @@ function readSpecies(segment: string) {
 
 describe('gbifSpeciesResource', () => {
   const mockGetSpecies = vi.fn();
+  const getIucnCategory = vi.fn();
 
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(getGbifService).mockReturnValue({ getSpecies: mockGetSpecies } as never);
+    vi.mocked(getGbifService).mockReturnValue({
+      getSpecies: mockGetSpecies,
+      getIucnCategory,
+    } as never);
   });
 
   it.each(['5219404', '05219404', '+5219404', '5219404%20'])(
@@ -63,6 +68,45 @@ describe('gbifSpeciesResource', () => {
     mockGetSpecies.mockResolvedValue(usage);
     const body = await readSpecies(String(key));
     expect(JSON.parse(required(body.result?.contents[0]).text)).toEqual(usage);
+  });
+
+  it('returns the synonym ID or a lookup outage in resource JSON', async () => {
+    mockGetSpecies.mockResolvedValue({
+      key: 2435262,
+      rank: 'SPECIES',
+      datasetKey: BACKBONE_CHECKLIST_KEY,
+      acceptedKey: 2435261,
+    });
+    getIucnCategory
+      .mockResolvedValueOnce({ code: 'VU', iucnTaxonID: '12520_1' })
+      .mockRejectedValueOnce(new McpError(JsonRpcErrorCode.Timeout, 'timeout'));
+    const first = await readSpecies('2435262');
+    expect(JSON.parse(required(first.result?.contents[0]).text)).toMatchObject({
+      key: 2435262,
+      acceptedKey: 2435261,
+      iucnRedListCategory: 'VU',
+      iucnTaxonId: '12520_1',
+    });
+    const second = await readSpecies('2435262');
+    expect(JSON.parse(required(second.result?.contents[0]).text)).toMatchObject({
+      key: 2435262,
+      notice: expect.stringContaining('unavailable'),
+    });
+  });
+
+  it('returns the Catalogue key on a numeric resource without an assessment request', async () => {
+    mockGetSpecies.mockResolvedValue({
+      key: 299463929,
+      rank: 'SPECIES',
+      datasetKey: COL_XR_CHECKLIST_KEY,
+      taxonID: '3WSJV',
+    });
+    const body = await readSpecies('299463929');
+    expect(JSON.parse(required(body.result?.contents[0]).text)).toMatchObject({
+      key: 299463929,
+      checklistTaxonKey: '3WSJV',
+    });
+    expect(getIucnCategory).not.toHaveBeenCalled();
   });
 
   it('returns species record for valid taxon key', async () => {

@@ -5,14 +5,8 @@
 
 import { resource, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import {
-  compactGeographicCoverages,
-  isGbifUuid,
-  projectContacts,
-  projectTemporalCoverages,
-  resolveDatasetRecordCount,
-  stripHtml,
-} from '@/mcp-server/tools/utils.js';
+import { datasetDetail } from '@/mcp-server/tools/dataset-detail.js';
+import { isGbifUuid, projectContacts } from '@/mcp-server/tools/utils.js';
 import { getGbifService } from '@/services/gbif/gbif-service.js';
 import type { RawDatasetRecord } from '@/services/gbif/types.js';
 
@@ -26,7 +20,7 @@ export const gbifDatasetResource = resource('gbif://dataset/{datasetKey}', {
   name: 'gbif-dataset',
   title: 'GBIF Dataset',
   description:
-    "Dataset metadata — title, description, version, publication date, registry modification date, possible duplicate (duplicateOfDatasetKey), citation, license, contacts, temporal and geographic coverage with its bounding boxes, the deletion timestamp of a dataset GBIF no longer publishes, and the publishing organization key that gbif_search_datasets takes as publishingOrg. Stable URI for provenance context. Use the dataset UUID from gbif_search_datasets or an occurrence record's datasetKey field.",
+    'Dataset metadata by UUID, including homepage, version, publication and registry dates, possible duplicate (duplicateOfDatasetKey), citation, license, contacts, temporal and geographic coverage with bounding boxes, deletion timestamp and publisher key, title and country when available. Pass the publisher key to gbif_search_datasets as publishingOrg. For survey protocols, call gbif_get_dataset with includeMethods true.',
   mimeType: 'application/json',
   params: z.object({
     datasetKey: z.string().describe('Dataset UUID (8-4-4-4-12 hex).'),
@@ -56,6 +50,15 @@ export const gbifDatasetResource = resource('gbif://dataset/{datasetKey}', {
     description: z.string().optional().describe('Dataset description. May be absent.'),
     license: z.string().optional().describe('License identifier. May be absent.'),
     doi: z.string().optional().describe('DOI for citation. May be absent.'),
+    homepage: z.string().optional().describe('Dataset homepage as supplied by GBIF.'),
+    publishingOrganizationTitle: z
+      .string()
+      .optional()
+      .describe('Name of the publishing organization.'),
+    publisherNotice: z
+      .string()
+      .optional()
+      .describe('Explains an unavailable publisher lookup and how to retry.'),
     citationText: z.string().optional().describe('Full citation text. May be absent.'),
     publishingCountry: z.string().optional().describe('Publishing organization country.'),
     publishingOrganizationKey: z
@@ -193,7 +196,7 @@ export const gbifDatasetResource = resource('gbif://dataset/{datasetKey}', {
       code: JsonRpcErrorCode.InvalidParams,
       when: 'The URI segment is not a UUID, or GBIF rejected the request as malformed.',
       recovery:
-        "Address the resource with the 8-4-4-4-12 hex UUID exactly as gbif_search_datasets returns it, or as it appears in an occurrence record's datasetKey field.",
+        'Address the resource with the 8-4-4-4-12 hex UUID from gbif_search_datasets or an occurrence record’s datasetKey. To resolve a DOI, pass it as doi to gbif_search_datasets.',
     },
   ],
 
@@ -223,25 +226,8 @@ export const gbifDatasetResource = resource('gbif://dataset/{datasetKey}', {
     }
 
     return {
-      key: raw.key,
-      title: raw.title,
-      duplicateOfDatasetKey: raw.duplicateOfDatasetKey ?? undefined,
-      version: raw.version ?? undefined,
-      pubDate: raw.pubDate ?? undefined,
-      modified: raw.modified ?? undefined,
-      deleted: raw.deleted,
-      type: raw.type,
-      description: raw.description ? stripHtml(raw.description) : undefined,
-      license: raw.license,
-      doi: raw.doi,
-      citationText: raw.citation?.text,
-      publishingCountry: raw.publishingCountry,
-      publishingOrganizationKey: raw.publishingOrganizationKey,
-      ...(await resolveDatasetRecordCount(raw, ctx)),
-      numConstituents: raw.numConstituents,
+      ...(await datasetDetail(raw, ctx)),
       ...projectContacts(raw.contacts, CONTACT_CAP),
-      ...projectTemporalCoverages(raw.temporalCoverages),
-      geographicCoverages: compactGeographicCoverages(raw.geographicCoverages),
     };
   },
 });

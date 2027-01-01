@@ -7,6 +7,13 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { getGbifService } from '@/services/gbif/gbif-service.js';
 import { clampReadLimit, readLimitSchema } from '../read-limits.js';
+import {
+  catalogueKey,
+  catalogueKeyField,
+  oneUsageKey,
+  resolveUsageKey,
+  usageKeyFields,
+} from '../species-key.js';
 import { escapeMarkdownText } from '../utils.js';
 
 /** An empty final page can belong to a historical usage, a leaf or an exhausted list. */
@@ -21,21 +28,18 @@ function buildNotice(offset: number, deleted: string | null | undefined): string
 export const gbifGetSpeciesChildren = tool('gbif_get_species_children', {
   title: 'Get Species Children',
   description:
-    "List direct children of a taxon usage within its own checklist — genera within a family, species within a genus, subspecies within a species. Each child is a usage of the parent's checklist: datasetKey names that checklist, key is its taxon usage key there, and nubKey is the mapped backbone key the occurrence tools take, absent where the backbone has no mapping. Paginated. Use gbif_match_species to get a backbone taxonKey first, then iterate with offset for large groups.",
+    "List direct children of a taxon usage within its own checklist — genera within a family, species within a genus, subspecies within a species. Each child is a usage of the parent's checklist: datasetKey names that checklist, key is its taxon usage key there, and nubKey is the mapped backbone key the occurrence tools take, absent where the backbone has no mapping. Paginated. Supply taxonKey or a Catalogue of Life checklistTaxonKey. Iterate with offset for large groups.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
-  input: z.object({
-    taxonKey: z
-      .number()
-      .int()
-      .nonnegative()
-      .describe(
-        'GBIF taxon key: a backbone key from gbif_match_species, or a taxon usage key of any checklist, such as key from gbif_search_species.',
-      ),
-    limit: readLimitSchema(z.number().int().min(1), 1000)
-      .default(20)
-      .describe('Number of children to return (default 20, max 1000).'),
-    offset: z.number().int().min(0).default(0).describe('Pagination offset.'),
-  }),
+  input: z
+    .object({
+      ...usageKeyFields,
+      limit: readLimitSchema(z.number().int().min(1), 1000)
+        .default(20)
+        .describe('Number of children to return (default 20, max 1000).'),
+      offset: z.number().int().min(0).default(0).describe('Pagination offset.'),
+    })
+    .strict()
+    .refine(oneUsageKey, 'Supply exactly one of taxonKey or a nonblank checklistTaxonKey.'),
   output: z.object({
     children: z
       .array(
@@ -47,6 +51,7 @@ export const gbifGetSpeciesChildren = tool('gbif_get_species_children', {
               .describe(
                 'Taxon usage key within the source checklist; not necessarily a backbone key.',
               ),
+            checklistTaxonKey: catalogueKeyField,
             datasetKey: z
               .string()
               .optional()
@@ -111,8 +116,9 @@ export const gbifGetSpeciesChildren = tool('gbif_get_species_children', {
     {
       reason: 'not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'No GBIF checklist has a taxon usage with this taxonKey.',
-      recovery: 'Use gbif_match_species to resolve a name to a valid backbone taxon key.',
+      when: 'No usage matches the numeric taxonKey or the exact Catalogue of Life checklistTaxonKey.',
+      recovery:
+        'Use gbif_search_species to find a numeric usage key, or check the exact case of checklistTaxonKey.',
     },
     {
       reason: 'invalid_filter',
@@ -125,11 +131,12 @@ export const gbifGetSpeciesChildren = tool('gbif_get_species_children', {
   ],
 
   async handler(input, ctx) {
+    const taxonKey = await resolveUsageKey(input, ctx);
     const clamp = clampReadLimit(input.limit, 1000, 'gbif_get_species_children', 'limit', ctx);
     input = { ...input, limit: clamp.applied };
-    ctx.log.info('Fetching species children', { taxonKey: input.taxonKey });
+    ctx.log.info('Fetching species children', { taxonKey });
     const raw = await getGbifService().getSpeciesChildren(
-      input.taxonKey,
+      taxonKey,
       { limit: input.limit, offset: input.offset },
       ctx,
     );
@@ -137,6 +144,7 @@ export const gbifGetSpeciesChildren = tool('gbif_get_species_children', {
     const children = (raw.results ?? []).map((r) => ({
       key: r.key,
       // As GBIF sends them: an unmapped usage has no nubKey, and none is inferred from key.
+      ...catalogueKey(r),
       datasetKey: r.datasetKey,
       nubKey: r.nubKey,
       scientificName: r.scientificName,
@@ -156,13 +164,13 @@ export const gbifGetSpeciesChildren = tool('gbif_get_species_children', {
     let notice: string | undefined;
     if (children.length === 0 && endOfRecords) {
       try {
-        const parent = await getGbifService().getSpecies(input.taxonKey, ctx);
+        const parent = await getGbifService().getSpecies(taxonKey, ctx);
         notice = buildNotice(offset, parent.deleted);
       } catch (err) {
         if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
           throw ctx.fail(
             'not_found',
-            `Taxon key ${input.taxonKey} not found in GBIF: no checklist has a taxon usage with that key.`,
+            `Taxon key ${taxonKey} not found in GBIF: no checklist has a taxon usage with that key.`,
           );
         }
         throw err;
@@ -206,6 +214,8 @@ export const gbifGetSpeciesChildren = tool('gbif_get_species_children', {
           : '';
       lines.push(`\n- **${escapeMarkdownText(name)}**${sci}`);
       if (child.key != null) lines.push(`  Taxon usage key: ${child.key}`);
+      if (child.checklistTaxonKey)
+        lines.push(`  Checklist taxon key: ${escapeMarkdownText(child.checklistTaxonKey)}`);
       if (child.datasetKey != null) lines.push(`  Dataset key: ${child.datasetKey}`);
       if (child.nubKey != null) lines.push(`  Backbone key: ${child.nubKey}`);
       if (child.rank) lines.push(`  Rank: ${child.rank}`);

@@ -178,29 +178,18 @@ describe('gbifSearchPublishers', () => {
     expect(mockSearchPublishers.mock.calls[0]?.[0]).not.toHaveProperty('country');
   });
 
-  /**
-   * A whitespace-only country reached the same silent outcome by a different route:
-   * the forward tested `?.trim()`, so it was dropped before the request. It is now
-   * forwarded verbatim, and `/organization?country=%20%20` answers `400 Cannot parse`
-   * — an error naming the value, which is the point.
-   */
-  it('forwards a whitespace-only country rather than dropping the filter', async () => {
-    mockSearchPublishers.mockResolvedValue({
-      results: [],
-      count: 0,
-      offset: 0,
-      limit: 20,
-      endOfRecords: true,
-    });
-
-    const ctx = createMockContext({ errors: gbifSearchPublishers.errors });
-    await gbifSearchPublishers.handler(gbifSearchPublishers.input.parse({ country: '   ' }), ctx);
-
-    expect(mockSearchPublishers).toHaveBeenCalledWith(
-      expect.objectContaining({ country: '   ' }),
-      ctx,
-    );
-  });
+  it.each(['   ', 'ZZZZ'])(
+    'rejects country %j locally instead of searching all publishers',
+    async (country) => {
+      const result = await runToolContract(gbifSearchPublishers, { country });
+      expect(result.structuredContent?.error?.data).toMatchObject({
+        reason: 'invalid_filter',
+        recovery: { hint: expect.stringContaining('enum name') },
+      });
+      expect(firstText(result.content)).toContain('alpha-3');
+      expect(mockSearchPublishers).not.toHaveBeenCalled();
+    },
+  );
 
   /** Omitting the field is still how a caller searches every country. */
   it('omits country when not provided', async () => {
@@ -293,27 +282,25 @@ describe('gbifSearchPublishers', () => {
     expect(text).toContain('US');
   });
 
-  /**
-   * #47 — a country value GBIF cannot parse comes back as a 400 ("Cannot parse ZZZZ
-   * into a known Country"), which this tool declared no contract entry for.
-   */
+  // A locally recognized code still needs the upstream 400 recovery contract.
   it('propagates the upstream invalid_filter reason and declares it (issue #47)', async () => {
     const { McpError, JsonRpcErrorCode } = await import('@cyanheads/mcp-ts-core/errors');
     mockSearchPublishers.mockRejectedValue(
       new McpError(
         JsonRpcErrorCode.InvalidParams,
-        'GBIF API returned HTTP 400 Bad Request. Cannot parse ZZZZ into a known Country',
+        'GBIF API returned HTTP 400 Bad Request. Cannot parse GB into a known Country',
         { status: 400, reason: 'invalid_filter' },
       ),
     );
 
     const ctx = createMockContext({ errors: gbifSearchPublishers.errors });
-    const input = gbifSearchPublishers.input.parse({ country: 'ZZZZ' });
+    const input = gbifSearchPublishers.input.parse({ country: 'GB' });
 
     const err = await Promise.resolve(gbifSearchPublishers.handler(input, ctx)).catch(
       (e: unknown) => e,
     );
     expect(err).toMatchObject({ data: { reason: 'invalid_filter' } });
+    expect(mockSearchPublishers).toHaveBeenCalledTimes(1);
 
     const declared = gbifSearchPublishers.errors?.find((e) => e.reason === 'invalid_filter');
     expect(declared?.code).toBe(JsonRpcErrorCode.InvalidParams);

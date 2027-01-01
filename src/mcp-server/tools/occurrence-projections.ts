@@ -7,6 +7,23 @@ import { z } from '@cyanheads/mcp-ts-core';
 import { COL_XR_CHECKLIST_KEY, type RawOccurrenceRecord } from '@/services/gbif/types.js';
 import { escapeMarkdownText, linkOrEscapedText } from './utils.js';
 
+/** GBIF can supply a canonical name from a different identification than the Backbone match. */
+export function formatOccurrenceNames(record: {
+  scientificName?: string | undefined;
+  canonicalName?: string | undefined;
+  verbatimScientificName?: string | undefined;
+}): string {
+  const heading = record.scientificName ?? record.verbatimScientificName ?? 'Unknown taxon';
+  const lines = [`## ${escapeMarkdownText(heading)}`];
+  if (record.canonicalName !== undefined)
+    lines.push(`**Canonical name:** ${escapeMarkdownText(record.canonicalName)}`);
+  if (record.verbatimScientificName !== undefined)
+    lines.push(
+      `**Verbatim scientific name:** ${escapeMarkdownText(record.verbatimScientificName)}`,
+    );
+  return lines.join('\n');
+}
+
 /** Catalogue of Life keys are strings, including digit-only keys. */
 export const checklistTaxonSchema = z.object({
   checklistKey: z

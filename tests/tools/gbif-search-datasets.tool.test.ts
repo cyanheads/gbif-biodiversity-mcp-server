@@ -359,7 +359,7 @@ describe('gbifSearchDatasets', () => {
           message: expect.stringContaining('publishingCountry'),
           data: {
             reason: 'invalid_filter',
-            recovery: { hint: expect.stringContaining('exact title, or enum name') },
+            recovery: { hint: expect.stringContaining('title or enum name') },
           },
         },
       });

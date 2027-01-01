@@ -48,6 +48,7 @@ describe('gbifSearchOccurrences', () => {
     vi.clearAllMocks();
     vi.mocked(getGbifService).mockReturnValue({
       searchOccurrences: mockSearchOccurrences,
+      checkOccurrenceKeys: async () => [],
     } as never);
   });
 
@@ -305,7 +306,7 @@ describe('gbifSearchOccurrences', () => {
         data: {
           reason: 'invalid_filter',
           recovery: {
-            hint: 'The message names the rejected value. To skip a text filter, omit it or send an empty string. Otherwise correct that one filter: geometry is a closed WKT ring in longitude latitude order, geoDistance is latitude,longitude,distance with the distance ending in km or m ("38.17,-3.95,25km"), ranges are "min,max", where "*" may stand for an open end, written with no whitespace between the "*" and the comma ("*,1990"), but never for the whole value, datasetKey is a UUID from gbif_search_datasets, publishingOrg is an organization UUID from gbif_search_publishers, gadmGid is an uppercase GADM GID such as ESP.1_1 taken from a GADM_LEVEL_0_GID through GADM_LEVEL_3_GID facet or the gadm field of gbif_get_occurrence, taxonKey takes a Backbone key and checklistTaxonKey a Catalogue of Life key such as 3WSJV from gbif_match_species, the second only with checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b and the first only without it, each typeStatus and establishmentMeans value must be a concept the message lists, and country and publishingCountry take a GBIF code, exact title, or enum name, ignoring case. Take a canonical code from a COUNTRY or PUBLISHING_COUNTRY facet on gbif_occurrence_facets.',
+            hint: 'The message names the rejected value. To skip a text filter, omit it or send an empty string. Otherwise correct that one filter: geometry is a closed WKT ring in longitude latitude order, geoDistance is latitude,longitude,distance with the distance ending in km or m ("38.17,-3.95,25km"), ranges are "min,max", where "*" may stand for an open end, written with no whitespace between the "*" and the comma ("*,1990"), but never for the whole value, datasetKey is a UUID from gbif_search_datasets, publishingOrg is an organization UUID from gbif_search_publishers, gadmGid is an uppercase GADM GID from gbif_search_gadm_areas or a value such as ESP.1_1 taken from a GADM_LEVEL_0_GID through GADM_LEVEL_3_GID facet or the gadm field of gbif_get_occurrence, taxonKey takes a Backbone key and checklistTaxonKey a Catalogue of Life key such as 3WSJV, BOLD.ACV6643 or SH0156900.10FU from gbif_match_species, the second only with checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b and the first with the Backbone or no checklistKey, and startDayOfYear takes days 1–366 or an ordered range. For continent, sex, lifeStage, typeStatus and establishmentMeans use a code or concept the message lists. For country and publishingCountry use GBIF codes, titles, or enum names. Codes ignore outer spaces and case. Titles and enum names also ignore accents, spaces, hyphens, periods, apostrophes and underscores. Take a canonical code from a COUNTRY or PUBLISHING_COUNTRY facet on gbif_occurrence_facets.',
           },
         },
       },
@@ -697,6 +698,7 @@ describe('gbifSearchOccurrences occurrenceStatus (#36)', () => {
     vi.clearAllMocks();
     vi.mocked(getGbifService).mockReturnValue({
       searchOccurrences: mockSearchOccurrences,
+      checkOccurrenceKeys: async () => [],
     } as never);
     mockSearchOccurrences.mockResolvedValue(emptyPage);
   });
@@ -808,6 +810,7 @@ describe('gbifSearchOccurrences iucnRedListCategory (#37)', () => {
     vi.clearAllMocks();
     vi.mocked(getGbifService).mockReturnValue({
       searchOccurrences: mockSearchOccurrences,
+      checkOccurrenceKeys: async () => [],
     } as never);
     mockSearchOccurrences.mockResolvedValue({
       results: [],

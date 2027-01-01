@@ -8,6 +8,18 @@ import { BACKBONE_CHECKLIST_KEY, type OccurrenceFilters } from '@/services/gbif/
 
 describe('occurrence predicates', () => {
   it.each([
+    ['institutionCode', ' iNaturalist ', 'iNaturalist'],
+    ['stateProvince', '\tEngland ', 'England'],
+    ['stateProvince', '\u00a0England\u00a0', '\u00a0England\u00a0'],
+    ['catalogNumber', ' B  10 0206633 ', 'B  10 0206633'],
+    ['recordedBy', '  Charles Darwin ', 'Charles Darwin'],
+    ['year', ' 2020 ', '2020'],
+  ])('handles GET padding on %s', (field, value, expected) => {
+    expect(occurrencePredicate({ [field]: value })).toMatchObject({
+      predicate: { value: expected },
+    });
+  });
+  it.each([
     [{ taxonKey: 2435261 }, 'TAXON_KEY', '2435261'],
     [{ country: 'US' }, 'COUNTRY', 'US'],
     [{ publishingCountry: 'PT' }, 'PUBLISHING_COUNTRY', 'PT'],

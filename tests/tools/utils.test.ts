@@ -256,7 +256,7 @@ describe('fromChecklistMatch', () => {
         rank: 'SPECIES',
         status: 'SYNONYM',
         acceptedName: 'Leucanthemum vulgare vulgare',
-        domain: 'Eukaryota',
+        kingdomAncestors: ['Eukaryota'],
         classification: {
           kingdom: 'Plantae',
           phylum: 'Tracheophyta',
@@ -1010,8 +1010,20 @@ describe('occurrenceFilterViolation', () => {
     },
   );
 
-  /** `3wsjv` under COL XR answers 0; observed keys use only `[0-9A-Z]`. */
-  it.each(['3wsjv', ' 3WSJV', '3WSJV ', '3WSJV\n', '3WS-JV', 'Lynx pardinus', '3WSJV;', 'É8288'])(
+  /** Keep BOLD and UNITE components intact, without accepting empty components. */
+  it.each([
+    '3wsjv',
+    ' 3WSJV',
+    '3WSJV ',
+    '3WSJV\n',
+    '3WS-JV',
+    'Lynx pardinus',
+    '3WSJV;',
+    'É8288',
+    'BOLD.',
+    '.ACV6643',
+    'BOLD..ACV6643',
+  ])(
     'rejects checklistTaxonKey %j outside the key alphabet, before the pairing',
     (checklistTaxonKey) => {
       for (const checklistKey of [COL_XR_CHECKLIST_KEY, undefined] as const) {
@@ -1248,6 +1260,12 @@ describe('sharedOccurrenceFilterFields checklistKey', () => {
 
 describe('occurrence filter table', () => {
   const everyFilter = {
+    q: 'roadkill',
+    verbatimScientificName: 'Chauliognathus lugubris',
+    continent: 'EUROPE',
+    lifeStage: 'Larva',
+    sex: 'Male',
+    startDayOfYear: '60,150',
     taxonKey: 0,
     scientificName: ' Panthera leo ',
     country: 'ZA',

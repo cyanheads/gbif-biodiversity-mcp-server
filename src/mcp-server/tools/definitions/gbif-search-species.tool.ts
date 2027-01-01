@@ -9,6 +9,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getGbifService } from '@/services/gbif/gbif-service.js';
+import { searchCount } from '@/services/gbif/search-count.js';
 import {
   BACKBONE_CHECKLIST_KEY,
   type RawSpeciesMatch,
@@ -16,6 +17,7 @@ import {
   TAXONOMIC_STATUS_VALUES,
 } from '@/services/gbif/types.js';
 import { clampReadLimit, readLimitSchema } from '../read-limits.js';
+import { catalogueKey, catalogueKeyField } from '../species-key.js';
 import {
   blankTextFilterViolation,
   escapeMarkdownText,
@@ -181,6 +183,7 @@ export const gbifSearchSpecies = tool('gbif_search_species', {
   description:
     'Search or browse the GBIF backbone taxonomy by default, or an explicit checklist datasetKey. Accepts scientific name fragments, rank and taxonomic status filters, and higher-taxon constraints — status ["ACCEPTED"] with rank SPECIES under a genus lists only that genus\'s accepted species. Useful for exploring what species exist under a higher taxon (e.g., "list all families of Coleoptera"), for simple name-fragment searches, or when gbif_match_species returns too narrow a result. The narrowest of kingdom, family and genus scopes the search by backbone key. With family or genus, kingdom is a hint and notice flags a different returned kingdom. Scope names require exact spelling in any letter case. A synonym scopes to its accepted taxon. An unresolved scope fails the call. Paginated — use limit and offset to walk through results, up to an offset + limit of 100,000.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
+  inputAliases: { query: 'q' },
   input: z.object({
     q: z
       .string()
@@ -247,6 +250,7 @@ export const gbifSearchSpecies = tool('gbif_search_species', {
               .describe(
                 'Taxon usage key within the source checklist; not necessarily a backbone key.',
               ),
+            checklistTaxonKey: catalogueKeyField,
             datasetKey: z
               .string()
               .optional()
@@ -490,6 +494,7 @@ export const gbifSearchSpecies = tool('gbif_search_species', {
 
     const taxa = (raw.results ?? []).map((r) => ({
       key: r.key,
+      ...catalogueKey(r),
       datasetKey: r.datasetKey,
       nubKey: r.nubKey,
       scientificName: r.scientificName,
@@ -510,7 +515,7 @@ export const gbifSearchSpecies = tool('gbif_search_species', {
       ...(typeof r.extinct === 'boolean' && { extinct: r.extinct }),
     }));
 
-    const totalCount = raw.count ?? 0;
+    const totalCount = searchCount(raw.count, taxa.length);
     const offset = raw.offset ?? input.offset;
     const limit = raw.limit ?? input.limit;
     const endOfRecords = raw.endOfRecords ?? true;
@@ -556,6 +561,8 @@ export const gbifSearchSpecies = tool('gbif_search_species', {
           : '';
       lines.push(`\n## ${escapeMarkdownText(name)}${sci}`);
       if (t.key != null) lines.push(`**Taxon usage key:** ${t.key}`);
+      if (t.checklistTaxonKey)
+        lines.push(`**Checklist taxon key:** ${escapeMarkdownText(t.checklistTaxonKey)}`);
       if (t.datasetKey != null) lines.push(`**Dataset key:** ${t.datasetKey}`);
       if (t.nubKey != null) lines.push(`**Backbone key:** ${t.nubKey}`);
       if (t.rank) lines.push(`**Rank:** ${t.rank}`);

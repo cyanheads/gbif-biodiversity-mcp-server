@@ -1,15 +1,18 @@
 /** @fileoverview Read-cap validation and bounded upstream workload contracts. */
 import { z } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { gbifBulkMatchSpecies } from '@/mcp-server/tools/definitions/gbif-bulk-match-species.tool.js';
 import { gbifCountOccurrences } from '@/mcp-server/tools/definitions/gbif-count-occurrences.tool.js';
 import { gbifGetDataset } from '@/mcp-server/tools/definitions/gbif-get-dataset.tool.js';
+import { gbifGetSpecies } from '@/mcp-server/tools/definitions/gbif-get-species.tool.js';
 import { gbifGetSpeciesChildren } from '@/mcp-server/tools/definitions/gbif-get-species-children.tool.js';
 import { gbifMatchSpecies } from '@/mcp-server/tools/definitions/gbif-match-species.tool.js';
 import { gbifOccurrenceFacets } from '@/mcp-server/tools/definitions/gbif-occurrence-facets.tool.js';
 import { gbifSearchDatasets } from '@/mcp-server/tools/definitions/gbif-search-datasets.tool.js';
+import { gbifSearchGadmAreas } from '@/mcp-server/tools/definitions/gbif-search-gadm-areas.tool.js';
 import { gbifSearchOccurrences } from '@/mcp-server/tools/definitions/gbif-search-occurrences.tool.js';
 import { gbifSearchPublishers } from '@/mcp-server/tools/definitions/gbif-search-publishers.tool.js';
 import { gbifSearchSpecies } from '@/mcp-server/tools/definitions/gbif-search-species.tool.js';
@@ -17,6 +20,13 @@ import { initGbifService } from '@/services/gbif/gbif-service.js';
 import { required, runToolContract } from '../helpers/tool-contract.js';
 
 const cases = [
+  { tool: gbifSearchGadmAreas, field: 'limit', cap: 1000, input: { within: 'CRI' } },
+  {
+    tool: gbifGetSpecies,
+    field: 'limit',
+    cap: 1000,
+    input: { taxonKey: 2435099, related: 'synonyms' },
+  },
   { tool: gbifSearchOccurrences, field: 'limit', cap: 300, input: {} },
   { tool: gbifOccurrenceFacets, field: 'facetLimit', cap: 999, input: { facet: 'COUNTRY' } },
   {
@@ -37,6 +47,9 @@ const cases = [
 
 /** Fresh definition modules, keyed by tool name, for the tests that change the clamp flag. */
 const definitionModules = {
+  gbif_get_species: () => import('@/mcp-server/tools/definitions/gbif-get-species.tool.js'),
+  gbif_search_gadm_areas: () =>
+    import('@/mcp-server/tools/definitions/gbif-search-gadm-areas.tool.js'),
   gbif_search_occurrences: () =>
     import('@/mcp-server/tools/definitions/gbif-search-occurrences.tool.js'),
   gbif_occurrence_facets: () =>
@@ -130,8 +143,144 @@ describe('matching inputs', () => {
   });
 });
 
+describe('unknown search totals', () => {
+  it.each([
+    { tool: gbifCountOccurrences, args: { taxonKey: 0 }, row: { key: 12 } },
+    { tool: gbifSearchOccurrences, args: { taxonKey: 0 }, row: { key: 12 } },
+    { tool: gbifSearchSpecies, args: { q: 'Puma' }, row: { key: 2435099 } },
+    { tool: gbifSearchDatasets, args: {}, row: { key: '4fa7b334-ce0d-4e88-aaae-2e0c138d049e' } },
+    { tool: gbifSearchPublishers, args: {}, row: { key: 'e2e717bf-551a-4917-bdc9-4fa0f342c530' } },
+    {
+      tool: gbifSearchGadmAreas,
+      args: { within: 'CRI' },
+      row: { id: 'CRI', gadmLevel: 0, englishType: [], variantName: [], higherRegions: [] },
+    },
+  ])('rejects a zero contradicted by a returned row in $tool.name', async ({ tool, args, row }) => {
+    const fetch = vi.fn(async () =>
+      Response.json({ count: 0, offset: 0, limit: 1, endOfRecords: true, results: [row] }),
+    );
+    vi.stubGlobal('fetch', fetch);
+    const result = await runToolContract(tool, args);
+    expect(result.structuredContent?.error?.code).toBe(JsonRpcErrorCode.SerializationError);
+    expect(JSON.stringify(result.content)).toContain('count');
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('checks a zero against the facet lookahead without summing overlapping buckets', async () => {
+    const page = (count: number) => {
+      const counts = [
+        { name: 'Larva', count },
+        { name: 'Caterpillar', count: 1 },
+      ];
+      return Response.json({ count, results: [], facets: [{ field: 'LIFE_STAGE', counts }] });
+    };
+    const fetch = vi.fn().mockResolvedValueOnce(page(1)).mockResolvedValueOnce(page(0));
+    vi.stubGlobal('fetch', fetch);
+    const args = { facet: 'LIFE_STAGE', facetLimit: 1 };
+    const valid = await runToolContract(gbifOccurrenceFacets, args);
+    expect(valid.structuredContent).toMatchObject({
+      totalOccurrences: 1,
+      counts: [{ name: 'Larva', count: 1 }],
+    });
+    expect(JSON.stringify(valid.content)).toContain('Larva');
+    const result = await runToolContract(gbifOccurrenceFacets, args);
+    expect(result.structuredContent?.error?.code).toBe(JsonRpcErrorCode.SerializationError);
+    expect(JSON.stringify(result.content)).toContain('count');
+  });
+
+  it.each([
+    { tool: gbifSearchOccurrences, args: { taxonKey: 0 } },
+    { tool: gbifCountOccurrences, args: { taxonKey: 0 } },
+    { tool: gbifOccurrenceFacets, args: { taxonKey: 0, facet: 'YEAR' } },
+    { tool: gbifSearchDatasets, args: { doi: '10.15468/aomfnb' } },
+    { tool: gbifSearchPublishers, args: { country: 'US' } },
+    { tool: gbifSearchSpecies, args: { q: 'Puma' } },
+  ])(
+    'keeps a missing count distinct from a confirmed zero in $tool.name',
+    async ({ tool, args }) => {
+      const fetch = vi.fn(async () =>
+        Response.json({ results: [], facets: [], endOfRecords: true }),
+      );
+      vi.stubGlobal('fetch', fetch);
+      const result = await runToolContract(tool, args);
+      expect(result.structuredContent?.error?.code).toBe(JsonRpcErrorCode.SerializationError);
+      expect(JSON.stringify(result.content)).toContain('count');
+      expect(fetch).toHaveBeenCalledTimes(1);
+    },
+  );
+});
+
+describe('argument aliases', () => {
+  it.each([
+    gbifSearchSpecies,
+    gbifSearchDatasets,
+    gbifSearchPublishers,
+    gbifSearchGadmAreas,
+    gbifCountOccurrences,
+    gbifSearchOccurrences,
+  ])('$name accepts query without advertising a second spelling', async (tool) => {
+    const fetch = fixture(0);
+    expect(tool.input.shape).not.toHaveProperty('query');
+    const canonical = await runToolContract(tool, { q: 'museum' });
+    expect(canonical.isError).not.toBe(true);
+    for (const spelling of ['query', 'Query']) {
+      const result = await runToolContract(tool, { [spelling]: 'museum' });
+      expect(result.structuredContent).toEqual(canonical.structuredContent);
+      expect(result.content).toEqual(canonical.content);
+    }
+    const conflict = await runToolContract(tool, { q: 'museum', query: 'museum' });
+    expect(conflict.structuredContent?.error?.data).toMatchObject({ reason: 'invalid_arguments' });
+    expect(fetch).toHaveBeenCalledTimes(3);
+    for (const [address] of fetch.mock.calls) {
+      expect(new URL(address).searchParams.get('q')).toBe('museum');
+    }
+  });
+
+  it('combines dimension and limit on a scoped facet and rejects duplicate keys', async () => {
+    const fetch = fixture(0);
+    const args = { country: 'SE', facet: 'YEAR', facetLimit: 2, q: 'roadkill' };
+    const control = await runToolContract(gbifOccurrenceFacets, args);
+    expect(control.structuredContent).toMatchObject({
+      facet: 'YEAR',
+      facetLimit: 2,
+      scope: { country: 'SE' },
+    });
+    for (const aliases of [
+      { dimension: 'YEAR', limit: 2 },
+      { dimension: 'YEAR', facetLimit: 2 },
+      { facet: 'YEAR', limit: 2 },
+    ]) {
+      const actual = await runToolContract(gbifOccurrenceFacets, {
+        country: 'SE',
+        query: 'roadkill',
+        ...aliases,
+      });
+      expect(actual.structuredContent).toEqual(control.structuredContent);
+      expect(actual.content).toEqual(control.content);
+    }
+    for (const duplicate of [{ dimension: 'YEAR' }, { limit: 2 }, { query: 'roadkill' }]) {
+      const result = await runToolContract(gbifOccurrenceFacets, { ...args, ...duplicate });
+      expect(result.structuredContent?.error?.data).toMatchObject({ reason: 'invalid_arguments' });
+    }
+    expect(fetch).toHaveBeenCalledTimes(4);
+    expect(new Set(fetch.mock.calls.map(([address]) => address)).size).toBe(1);
+  });
+});
+
 describe('form inputs', () => {
   const occurrence = [
+    'q',
+    'continent',
+    'sex',
+    'lifeStage',
+    'startDayOfYear',
+    'verbatimScientificName',
+    'license',
+    'mediaType',
+    'basisOfRecord',
+    'occurrenceStatus',
+    'checklistKey',
+    'iucnRedListCategory',
     'scientificName',
     'stateProvince',
     'geometry',
@@ -166,12 +315,12 @@ describe('form inputs', () => {
     { tool: gbifOccurrenceFacets, fields: occurrence, extra: { facet: 'COUNTRY' } },
     {
       tool: gbifSearchSpecies,
-      fields: ['q', 'kingdom', 'family', 'genus', 'datasetKey'],
+      fields: ['q', 'kingdom', 'family', 'genus', 'datasetKey', 'rank'],
       extra: {},
     },
     {
       tool: gbifSearchDatasets,
-      fields: ['q', 'publishingCountry', 'publishingOrg', 'hostingOrg'],
+      fields: ['q', 'publishingCountry', 'publishingOrg', 'hostingOrg', 'type', 'doi'],
       extra: {},
     },
     { tool: gbifSearchPublishers, fields: ['q', 'country'], extra: {} },
@@ -187,8 +336,50 @@ describe('form inputs', () => {
       });
       expect(form.structuredContent).toEqual(control.structuredContent);
       expect(form.content).toEqual(control.content);
+      // A zero under key 0 includes the same supplementary key check on both calls.
+      const reads = tool === gbifCountOccurrences ? 2 : 1;
+      expect(fetch).toHaveBeenCalledTimes(2 * reads);
+      const urls = fetch.mock.calls.map(([address]) => address);
+      expect(urls.slice(reads)).toEqual(urls.slice(0, reads));
+      if (tool === gbifCountOccurrences)
+        expect(new URL(required(urls[1])).pathname).toBe('/v1/species/0');
+    },
+  );
+
+  it('omits empty match rank and checklist controls before calling GBIF', async () => {
+    const fetch = vi.fn(async (_address: string) =>
+      Response.json({
+        matchType: 'EXACT',
+        usageKey: 2882316,
+        scientificName: 'Fagus sylvatica L.',
+        rank: 'SPECIES',
+        confidence: 99,
+      }),
+    );
+    vi.stubGlobal('fetch', fetch);
+    const name = 'Fagus sylvatica';
+    for (const [tool, input, blanks] of [
+      [gbifMatchSpecies, { name }, { rank: '', checklistKey: '' }],
+      [gbifBulkMatchSpecies, { names: [name] }, { checklistKey: '' }],
+    ] as const) {
+      fetch.mockClear();
+      const control = await runToolContract(tool, input);
+      expect(control.isError).not.toBe(true);
+      const form = await runToolContract(tool, { ...input, ...blanks });
+      expect(form.structuredContent).toEqual(control.structuredContent);
+      expect(form.content).toEqual(control.content);
       expect(fetch).toHaveBeenCalledTimes(2);
       expect(required(fetch.mock.calls[1])[0]).toBe(required(fetch.mock.calls[0])[0]);
+    }
+  });
+
+  it.each([{ facet: '' }, { license: [''] }, { basisOfRecord: [] }, { mediaType: ' ' }])(
+    'rejects an invalid form value %j before any request',
+    async (bad) => {
+      const fetch = fixture();
+      const result = await runToolContract(gbifOccurrenceFacets, { facet: 'COUNTRY', ...bad });
+      expect(result.structuredContent?.error?.data).toMatchObject({ reason: 'invalid_arguments' });
+      expect(fetch).not.toHaveBeenCalled();
     },
   );
 
@@ -241,7 +432,13 @@ describe('form inputs', () => {
     expect(JSON.stringify(bulk.content)).toContain('Oenanthe (kingdom: )');
     expect(JSON.stringify(bulk.structuredContent?.results)).toContain('Resubmit this name');
     expect(JSON.stringify(bulk.content)).toContain('Resubmit this name');
-    expect(fetch).toHaveBeenCalledTimes(51);
+    // Each tie gets one verbose lookup. The unprocessed name gets neither call.
+    expect(fetch).toHaveBeenCalledTimes(102);
+    expect(
+      fetch.mock.calls.filter(
+        ([address]) => new URL(address).searchParams.get('verbose') === 'true',
+      ),
+    ).toHaveLength(51);
     for (const [address] of fetch.mock.calls)
       expect(new URL(address).searchParams.has('kingdom')).toBe(false);
   });

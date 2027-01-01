@@ -63,6 +63,535 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
+describe('occurrence names and key diagnostics', () => {
+  it('checks only the first ten distinct keys and distinguishes 404 from failed or incomplete responses', async () => {
+    const keyList = [0, 0, 999999999, 2147483648, 206094766, 4, 5, 6, 7, 8, 9, 10];
+    const replies = [
+      Response.json({ count: 0 }),
+      Response.json({ key: 0, datasetKey: BACKBONE_CHECKLIST_KEY, nubKey: 0 }),
+      new Response('', { status: 404 }),
+      new Response('', { status: 400 }),
+      Response.json({ key: 206094766, datasetKey: '2c38cf8a-f981-4dfb-bc9d-dd2b6fc792ed' }),
+      Response.json({ key: 4 }),
+      new Response('', { status: 503 }),
+      new Response('bad json'),
+      Response.json({ key: 700, datasetKey: '2c38cf8a-f981-4dfb-bc9d-dd2b6fc792ed' }),
+      Response.json({ key: 8, datasetKey: BACKBONE_CHECKLIST_KEY }),
+      Response.json({ key: 9, datasetKey: BACKBONE_CHECKLIST_KEY }),
+    ];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        requests.push(new URL(url));
+        return replies.shift();
+      }),
+    );
+    const result = await runToolContract(gbifCountOccurrences, {
+      taxonKey: keyList,
+      checklistKey: BACKBONE_CHECKLIST_KEY,
+    });
+    expect(requests.slice(1).map((r) => r.pathname)).toEqual(
+      [0, 999999999, 2147483648, 206094766, 4, 5, 6, 7, 8, 9].map((k) => `/v1/species/${k}`),
+    );
+    const notice = result.structuredContent?.notice;
+    expect(notice).toContain('999999999 (HTTP 404)');
+    expect(notice).toContain('206094766 belongs to checklist');
+    expect(notice).toContain('no Backbone mapping');
+    expect(notice).not.toMatch(/taxonKey (0|2147483648|[4-9]) /);
+    expect(JSON.stringify(result.content)).toContain('999999999 (HTTP 404)');
+  });
+  it('only reports a confirmed Catalogue of Life miss and preserves numeric and dotted keys', async () => {
+    bodies.push(
+      { count: 0 },
+      { usage: { key: '8288' } },
+      { diagnostics: { matchType: 'NONE' } },
+      {},
+      { diagnostics: { matchType: 'NONE' }, usage: { key: 'SH0156900.10FU' } },
+    );
+    const keys = ['8288', 'ZZZZZZ', 'BOLD.ACV6643', 'SH0156900.10FU'];
+    const result = await runToolContract(gbifSearchOccurrences, {
+      checklistKey: COL_XR_CHECKLIST_KEY,
+      checklistTaxonKey: keys,
+    });
+    expect(
+      requests
+        .slice(1)
+        .map((r) => [
+          r.pathname,
+          r.searchParams.get('usageKey'),
+          r.searchParams.get('checklistKey'),
+        ]),
+    ).toEqual(keys.map((key) => ['/v2/species/match', key, COL_XR_CHECKLIST_KEY]));
+    expect(result.structuredContent?.notice).toContain('checklistTaxonKey ZZZZZZ');
+    expect(result.structuredContent?.notice).not.toMatch(/8288|ACV6643|10FU/);
+  });
+  it.each(['TAXON_MATCH_HIGHERRANK', 'TAXON_MATCH_FUZZY', 'TAXON_MATCH_NONE'])(
+    'checks the source for %s only on detail',
+    async (issue) => {
+      const row = { key: 5938033537, issues: [issue] };
+      bodies.push({ count: 1, results: [row] }, row, {
+        'http://rs.tdwg.org/dwc/terms/scientificName': 'Chauliognathus lugubris',
+      });
+      const search = await runToolContract(gbifSearchOccurrences, {});
+      expect(JSON.stringify(search.content)).toContain('## Unknown taxon');
+      const detail = await runToolContract(gbifGetOccurrence, { occurrenceKey: row.key });
+      expect(detail.structuredContent?.verbatimScientificName).toBe('Chauliognathus lugubris');
+      expect(JSON.stringify(detail.content)).toContain('## Chauliognathus lugubris');
+      expect(requests.map((r) => r.pathname)).toEqual([
+        '/v1/occurrence/search',
+        '/v1/occurrence/5938033537',
+        '/v1/occurrence/5938033537/verbatim',
+      ]);
+    },
+  );
+  it('does not replace an existing name or invent a missing Darwin Core term', async () => {
+    const named = {
+      key: 1,
+      issues: ['TAXON_MATCH_NONE'],
+      verbatimScientificName: 'A',
+      canonicalName: 'A',
+      scientificName: 'A',
+    };
+    bodies.push(
+      named,
+      { key: 2, issues: ['TAXON_ID_NOT_FOUND'] },
+      { key: 3, issues: ['TAXON_MATCH_NONE'] },
+      {},
+    );
+    const a = await runToolContract(gbifGetOccurrence, { occurrenceKey: 1 });
+    expect(a.structuredContent).toMatchObject(named);
+    expect(JSON.stringify(a.content)).toContain('**Canonical name:** A');
+    for (const occurrenceKey of [2, 3]) {
+      const result = await runToolContract(gbifGetOccurrence, { occurrenceKey });
+      expect(result.structuredContent).toMatchObject({ key: occurrenceKey });
+      expect(result.structuredContent?.verbatimScientificName).toBeUndefined();
+      expect(result.structuredContent?.verbatimNameNotice).toBeUndefined();
+    }
+    expect(requests.map((r) => r.pathname)).toEqual([
+      '/v1/occurrence/1',
+      '/v1/occurrence/2',
+      '/v1/occurrence/3',
+      '/v1/occurrence/3/verbatim',
+    ]);
+  });
+  it.each(['{', 'null', '{"http://rs.tdwg.org/dwc/terms/scientificName":5}'])(
+    'keeps detail on unreadable verbatim data %s',
+    async (body) => {
+      vi.mocked(fetch)
+        .mockResolvedValueOnce(Response.json({ key: 1, issues: ['TAXON_MATCH_FUZZY'] }))
+        .mockResolvedValueOnce(new Response(body));
+      const result = await runToolContract(gbifGetOccurrence, { occurrenceKey: 1 });
+      expect(result.structuredContent).toMatchObject({
+        key: 1,
+        verbatimNameNotice: expect.stringContaining('Retry later'),
+      });
+      expect(JSON.stringify(result.content)).toContain('Retry later');
+      expect(fetch).toHaveBeenCalledTimes(2);
+    },
+  );
+  it.for([42, {}, [], '  '])('ignores unusable verbatim name %j', async (value) => {
+    const row = { key: 1, scientificName: 'Sciurus', verbatimScientificName: value };
+    bodies.push({ count: 1, results: [row] }, row);
+    const search = await runToolContract(gbifSearchOccurrences, {});
+    const detail = await runToolContract(gbifGetOccurrence, { occurrenceKey: 1 });
+    expect(search.structuredContent?.occurrences).toMatchObject([{ key: 1 }]);
+    expect(detail.structuredContent?.key).toBe(1);
+    for (const result of [search, detail]) {
+      expect(JSON.stringify(result.structuredContent)).not.toContain('verbatimScientificName');
+      expect(JSON.stringify(result.content)).toContain('## Sciurus');
+    }
+  });
+  it('keeps valid links and reasons beside invalid optional metadata', async () => {
+    bodies.push(
+      { key: 1 },
+      {
+        relatedOccurrences: [
+          {
+            occurrence: {
+              gbifId: '2',
+              year: '2001',
+              catalogNumber: 123,
+              recordedBy: ['A', null],
+              institutionCode: 'B',
+            },
+            reasons: ['SAME_DATE'],
+          },
+          { occurrence: { gbifId: '3', recordedBy: 'invalid' }, reasons: ['SAME_SPECIMEN'] },
+        ],
+      },
+    );
+    const result = await runToolContract(gbifGetOccurrence, {
+      occurrenceKey: 1,
+      includeRelated: true,
+    });
+    expect(result.structuredContent?.relatedOccurrences).toEqual([
+      { key: 2, reasons: ['SAME_DATE'], institutionCode: 'B' },
+      { key: 3, reasons: ['SAME_SPECIMEN'] },
+    ]);
+    expect(JSON.stringify(result.content)).toContain('SAME_DATE');
+    expect(JSON.stringify(result.content)).not.toMatch(/invalid|2001/);
+  });
+  it.each([400, 401, 403, 404, 422, 429, 503])(
+    'keeps detail on a verbatim HTTP %s without retrying',
+    async (status) => {
+      vi.mocked(fetch)
+        .mockResolvedValueOnce(Response.json({ key: 1, issues: ['TAXON_MATCH_FUZZY'] }))
+        .mockResolvedValueOnce(new Response('', { status }));
+      const result = await runToolContract(gbifGetOccurrence, { occurrenceKey: 1 });
+      expect(result.structuredContent).toMatchObject({
+        key: 1,
+        verbatimNameNotice: expect.stringContaining('Retry later'),
+      });
+      expect(JSON.stringify(result.content)).toContain('Retry later');
+      expect(fetch).toHaveBeenCalledTimes(2);
+    },
+  );
+  it('reads the verbatim record alongside related links and preserves sparse link metadata', async () => {
+    const source = Promise.withResolvers<Response>();
+    const link = {
+      datasetKey: 'b5cdf794-8fa4-4a85-8b26-755d087bf531',
+      scientificName: 'Quercus × sternbergii',
+      basisOfRecord: 'PRESERVED_SPECIMEN',
+      institutionCode: 'MNHN',
+      collectionCode: 'P',
+      catalogNumber: 'P00861407',
+      countryCode: 'US',
+      year: 2022,
+    };
+    const reasons = ['SAME_DATE'];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.endsWith('/verbatim')) {
+          source.resolve(
+            Response.json({
+              'http://rs.tdwg.org/dwc/terms/scientificName': 'Quercus × sternbergii',
+            }),
+          );
+          return source.promise;
+        }
+        if (url.endsWith('/related')) {
+          await source.promise;
+          return Response.json({
+            relatedOccurrences: [
+              {
+                occurrence: {
+                  gbifId: '4152910306',
+                  ...link,
+                  recordNumber: null,
+                  recordedBy: ['Sternberg, G.', 'Richardson, D.'],
+                  taxonKey: 'CDY2T',
+                },
+                reasons,
+              },
+              {
+                occurrence: { gbifId: '4101546316', recordNumber: '20221009-5', recordedBy: [] },
+                reasons,
+              },
+            ],
+          });
+        }
+        return Response.json({ key: 4898035547, issues: ['TAXON_MATCH_NONE'] });
+      }),
+    );
+    const result = await runToolContract(gbifGetOccurrence, {
+      occurrenceKey: 4898035547,
+      includeRelated: true,
+    });
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(result.structuredContent?.verbatimScientificName).toBe('Quercus × sternbergii');
+    expect(result.structuredContent?.relatedOccurrences).toEqual([
+      { key: 4152910306, reasons, ...link, recordedBy: 'Sternberg, G.|Richardson, D.' },
+      { key: 4101546316, reasons, recordNumber: '20221009-5' },
+    ]);
+    for (const value of [...Object.values(link), '20221009-5', 'Sternberg, G.&#124;Richardson, D.'])
+      expect(JSON.stringify(result.content)).toContain(String(value));
+  });
+  it.each(['key', 'verbatim'])('propagates caller cancellation during %s lookup', async (kind) => {
+    const controller = new AbortController();
+    const reason = new Error('caller cancelled');
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(
+        Response.json(kind === 'key' ? { count: 0 } : { key: 1, issues: ['TAXON_MATCH_NONE'] }),
+      )
+      .mockImplementationOnce(async () => {
+        controller.abort(reason);
+        throw reason;
+      });
+    const result =
+      kind === 'key'
+        ? gbifCountOccurrences.handler(
+            gbifCountOccurrences.input.parse({ taxonKey: 1 }),
+            createMockContext({ signal: controller.signal, errors: gbifCountOccurrences.errors }),
+          )
+        : gbifGetOccurrence.handler(
+            gbifGetOccurrence.input.parse({ occurrenceKey: 1 }),
+            createMockContext({ signal: controller.signal, errors: gbifGetOccurrence.errors }),
+          );
+    await expect(result).rejects.toBe(reason);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+  it.each(calls)('$name makes no lookup for a nonzero total on an empty page', async ({ run }) => {
+    bodies.push({ count: 3, results: [], facets: [] });
+    const result = await run({ taxonKey: 0 });
+    expect(result.isError).not.toBe(true);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.searchParams.get('taxonKey')).toBe('0');
+  });
+
+  it.each(calls)('$name identifies foreign checklist keys on zero totals', async ({ run }) => {
+    bodies.push(
+      { count: 0, results: [], facets: [] },
+      {
+        key: 152543218,
+        datasetKey: '6d9e952f-948c-4483-9807-575348147c7e',
+        nubKey: 2498252,
+      },
+    );
+    const result = await run({ taxonKey: 152543218 });
+    expect(result.structuredContent?.notice).toContain('2498252');
+    expect(JSON.stringify(result.content)).toContain('6d9e952f-948c-4483-9807-575348147c7e');
+    expect(requests[1]?.pathname).toBe('/v1/species/152543218');
+  });
+
+  it('heads search and detail with the interpreted scientific name', async () => {
+    const row = {
+      key: 6450794310,
+      scientificName: 'Exidia reflexa F.Wu',
+      canonicalName: 'Exidia repleta',
+      verbatimScientificName: 'Exidia repleta Spirin & Viner',
+    };
+    bodies.push(row, { count: 1, results: [row] });
+    const detail = await runToolContract(gbifGetOccurrence, { occurrenceKey: row.key });
+    const search = await runToolContract(gbifSearchOccurrences, { taxonKey: 12195675 });
+    for (const response of [detail, search]) {
+      expect(JSON.stringify(response.content)).toContain('## Exidia reflexa F.Wu');
+      expect(JSON.stringify(response.content)).toContain('Exidia repleta Spirin &#38; Viner');
+    }
+    expect(detail.structuredContent).toMatchObject(row);
+    expect(search.structuredContent).toMatchObject({ occurrences: [row] });
+    expect(requests).toHaveLength(2);
+  });
+});
+
+describe('occurrence filter parity', () => {
+  it('normalizes alternate continent spellings and accepts numeric padding on days', async () => {
+    population();
+    const result = await runToolContract(gbifCountOccurrences, {
+      continent: ['North America', 'north-america', 'NorthAmerica', 'South.America'],
+      startDayOfYear: ' 10, 25 ',
+    });
+    expect(result.structuredContent?.scope).toMatchObject({
+      continent: ['NORTH_AMERICA', 'NORTH_AMERICA', 'NORTH_AMERICA', 'SOUTH_AMERICA'],
+    });
+    expect(requests[0]?.searchParams.getAll('continent')).toEqual([
+      'NORTH_AMERICA',
+      'NORTH_AMERICA',
+      'NORTH_AMERICA',
+      'SOUTH_AMERICA',
+    ]);
+  });
+  it.each(calls)(
+    '$name sends and echoes the same normalized fields on GET and POST',
+    async ({ run, controls }) => {
+      const input = {
+        q: 'road kill',
+        verbatimScientificName: 'Name & author ',
+        continent: ['europe', ' NORTH_AMERICA '],
+        startDayOfYear: '*,150',
+        lifeStage: ['larva', ' ADULT '],
+        sex: ' female ',
+      };
+      const scope = {
+        ...input,
+        continent: ['EUROPE', 'NORTH_AMERICA'],
+        lifeStage: ['Larva', 'Adult'],
+        sex: 'Female',
+        occurrenceStatus: 'PRESENT',
+      };
+      for (const taxonKey of [5133088, Array(300).fill(5133088)]) {
+        population();
+        const result = await run({ ...input, taxonKey, ...controls });
+        expect(result.structuredContent).toMatchObject({
+          scope: { ...scope, taxonKey },
+          notice: expect.stringContaining('any term'),
+        });
+        for (const text of [
+          'any term',
+          'Absence records',
+          'NORTH_AMERICA',
+          'Larva',
+          'Name & author ',
+          'Female',
+          '*,150',
+          'road kill',
+        ])
+          expect(JSON.stringify(result.content)).toContain(text);
+      }
+      const params = requests[0]?.searchParams;
+      for (const [field, value] of Object.entries(scope))
+        expect(params?.getAll(field)).toEqual([value].flat());
+      expect(requests[1]?.pathname).toBe('/v1/occurrence/search/predicate');
+      const body = JSON.parse(String(vi.mocked(fetch).mock.calls[1]?.[1]?.body));
+      expect(body).toMatchObject({
+        q: 'road kill',
+        predicate: {
+          type: 'and',
+          predicates: expect.arrayContaining([
+            { key: 'VERBATIM_SCIENTIFIC_NAME', type: 'equals', value: 'Name & author' },
+            { key: 'CONTINENT', type: 'in', values: ['EUROPE', 'NORTH_AMERICA'] },
+            { key: 'START_DAY_OF_YEAR', type: 'equals', value: '*,150' },
+            { key: 'LIFE_STAGE', type: 'in', values: ['Larva', 'Adult'] },
+            { key: 'SEX', type: 'equals', value: 'Female' },
+          ]),
+        },
+      });
+      expect(requests).toHaveLength(2);
+    },
+  );
+  it.each(calls)('$name handles empty and invalid filters before dispatch', async ({ run }) => {
+    for (const field of [
+      'continent',
+      'lifeStage',
+      'sex',
+      'q',
+      'verbatimScientificName',
+      'startDayOfYear',
+    ]) {
+      const invalid = ['continent', 'lifeStage', 'sex'].includes(field)
+        ? [[' '], ['invalid']]
+        : [' '];
+      for (const member of invalid) {
+        const result = await run({ [field]: member });
+        const path = Array.isArray(member) ? `${field}[0]` : field;
+        expect(result.structuredContent?.error).toMatchObject({
+          message: expect.stringContaining(path),
+          data: {
+            reason: 'invalid_filter',
+            recovery: { hint: expect.stringContaining('startDayOfYear') },
+          },
+        });
+        expect(JSON.stringify(result.content)).toContain(field);
+      }
+    }
+    expect(requests).toHaveLength(0);
+    population();
+    const empty = await run({
+      continent: '',
+      lifeStage: '',
+      sex: '',
+      q: '',
+      verbatimScientificName: '',
+      startDayOfYear: '',
+    });
+    expect(empty.structuredContent?.scope).toEqual({ occurrenceStatus: 'PRESENT' });
+  });
+  it.each(['road kill', '"road kill"', 'road-kill', 'Doñana Málaga', '木-花'])(
+    'warns on several terms in %s',
+    async (q) => {
+      bodies.push({ count: 0 });
+      const result = await runToolContract(gbifCountOccurrences, { q, occurrenceStatus: 'ANY' });
+      expect(result.structuredContent?.notice).toContain('any term');
+    },
+  );
+  it.each(['  roadkill  ', '"roadkill"', 'Doñana', '  -  '])(
+    'does not infer multiple terms in %s',
+    async (q) => {
+      population();
+      const result = await runToolContract(gbifCountOccurrences, { q, occurrenceStatus: 'ANY' });
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent?.notice).toBeUndefined();
+    },
+  );
+  it('keeps q alone at the root and scientificName on GET', async () => {
+    const q = 'roadkill '.repeat(500);
+    population();
+    population();
+    await runToolContract(gbifCountOccurrences, { q, occurrenceStatus: 'ANY' });
+    expect(JSON.parse(String(vi.mocked(fetch).mock.calls[0]?.[1]?.body))).toEqual({
+      q,
+      limit: 0,
+      offset: 0,
+    });
+    await runToolContract(gbifCountOccurrences, { q, scientificName: 'Erinaceus europaeus' });
+    expect(requests[1]?.pathname).toBe('/v1/occurrence/search');
+    expect(requests[1]?.searchParams.get('q')).toBe(q);
+    expect(requests[1]?.searchParams.get('scientificName')).toBe('Erinaceus europaeus');
+  });
+  it.each([1, 366, '001', '60,150', '*,150', '60,*', '1,366', '2,2'])(
+    'accepts day %s',
+    async (startDayOfYear) => {
+      population();
+      const result = await runToolContract(gbifCountOccurrences, { startDayOfYear });
+      expect(result.structuredContent?.scope).toMatchObject({ startDayOfYear });
+      expect(requests[0]?.searchParams.get('startDayOfYear')).toBe(String(startDayOfYear));
+    },
+  );
+  it.each([
+    0,
+    367,
+    0.5,
+    '0',
+    '367',
+    '150,60',
+    '1.2',
+    '1e2',
+    '*',
+    '*,*',
+    '1,2,3',
+    '1,',
+    '*,367',
+    '0,*',
+    ' * ,2',
+  ])('rejects day %s', async (startDayOfYear) => {
+    const result = await runToolContract(gbifCountOccurrences, { startDayOfYear });
+    expect(result.structuredContent?.error?.data).toMatchObject({ reason: 'invalid_filter' });
+    expect(requests).toHaveLength(0);
+  });
+  it.each([
+    ['CONTINENT', 'continent', 'NORTH_AMERICA'],
+    ['LIFE_STAGE', 'lifeStage', 'Caterpillar'],
+    ['SEX', 'sex', 'Other'],
+    ['START_DAY_OF_YEAR', 'startDayOfYear', '366'],
+    ['VERBATIM_SCIENTIFIC_NAME', 'verbatimScientificName', 'a × b'],
+  ])('pages and reapplies %s', async (facet, filter, name) => {
+    bodies.push(
+      {
+        count: 20,
+        facets: [
+          {
+            field: facet,
+            counts: [
+              { name, count: 12 },
+              { name: 'other', count: 8 },
+            ],
+          },
+        ],
+      },
+      { count: 12 },
+      { count: 20, facets: [] },
+    );
+    const result = await runToolContract(gbifOccurrenceFacets, {
+      facet,
+      facetLimit: 1,
+      includeLabels: true,
+      q: 'road kill',
+    });
+    expect(result.structuredContent).toMatchObject({
+      truncated: true,
+      notice: expect.stringContaining('any term'),
+      counts: [{ name, count: 12 }],
+    });
+    expect(JSON.stringify(result.content)).toContain(name);
+    const page = gbifOccurrenceFacets.output.parse(result.structuredContent);
+    await runToolContract(gbifCountOccurrences, { [filter]: page.counts[0]?.name });
+    expect(requests[1]?.searchParams.get(filter)).toBe(name);
+    const past = await runToolContract(gbifOccurrenceFacets, { facet, facetOffset: 5 });
+    expect(past.structuredContent?.notice).toContain('facetOffset 5');
+    expect(requests).toHaveLength(3);
+  });
+});
+
 function population() {
   bodies.push({
     count: 31,
@@ -229,6 +758,14 @@ describe('closed occurrence vocabularies', () => {
       for (const [args, applied] of [
         [scalars, scalars],
         [
+          { mediaType: 'stillimage', license: 'cc_by_4_0' },
+          { mediaType: 'StillImage', license: 'CC_BY_4_0' },
+        ],
+        [
+          { mediaType: ' StillImage ', license: ' CC_BY_4_0 ' },
+          { mediaType: 'StillImage', license: 'CC_BY_4_0' },
+        ],
+        [
           {
             ...lists,
             typeStatus: ['holotype', ' Isotype '],
@@ -253,7 +790,7 @@ describe('closed occurrence vocabularies', () => {
           expect(text).toContain(`"${field}":${JSON.stringify(values)}`);
         }
       }
-      expect(requests).toHaveLength(3);
+      expect(requests).toHaveLength(5);
     },
   );
 
@@ -931,7 +1468,7 @@ describe('GADM, specimen, collector, and media filters (#77, #78)', () => {
   it.each(calls)(
     '$name rejects a mediaType outside the four GBIF values before any request',
     async ({ run }) => {
-      for (const mediaType of ['stillimage', 'Image', 'AUDIO', '']) {
+      for (const mediaType of ['Image', 'AUDIO', ' ']) {
         const result = await run({ mediaType });
         expect(result.isError).toBe(true);
         expect(result.structuredContent?.error).toMatchObject({
@@ -1941,7 +2478,13 @@ describe('Catalogue of Life scope (#90)', () => {
         expect(text).toContain(applied);
         expect(text).toContain(included);
       }
-      expect(requests).toHaveLength(2);
+      expect(requests.map((r) => r.pathname)).toEqual([
+        '/v1/occurrence/search',
+        '/v1/species/0',
+        '/v1/occurrence/search',
+        '/v2/species/match',
+        '/v2/species/match',
+      ]);
     },
   );
 });
@@ -2274,7 +2817,7 @@ describe('publisher, geospatial issue, type status, establishment means, and lic
     async ({ run }) => {
       for (const license of [
         'CC_BY_SA_4_0',
-        'cc_by_4_0',
+        ' ',
         'http://creativecommons.org/licenses/by/4.0/legalcode',
       ]) {
         const result = await run({ license });
@@ -2451,7 +2994,12 @@ describe('row values passed back to the occurrence filters (#87)', () => {
       });
       expect(result.isError).not.toBe(true);
     }
-    expect(new Set(requests.map(String)).size).toBe(1);
+    expect(requests.map((r) => r.pathname)).toEqual(
+      Array(3).fill(['/v1/occurrence/search', '/v1/species/2435261']).flat(),
+    );
+    expect(
+      new Set(requests.filter((r) => r.pathname === '/v1/occurrence/search').map(String)).size,
+    ).toBe(1);
     expect(requests[0]!.searchParams.has('includeMedia')).toBe(false);
   });
   it.each([
@@ -2513,7 +3061,7 @@ describe('several values in one filter (#98)', () => {
             occurrenceStatus: 'ANY',
           },
         ]) {
-          bodies.push({ count: 0, results: [], facets: [] });
+          bodies.push({ count: 31, results: [], facets: [] });
           const result = await run({ ...scope, ...controls });
           expect(result.isError).not.toBe(true);
           expect(result.structuredContent?.scope).toEqual(scope);
@@ -2675,7 +3223,7 @@ describe('several values in one filter (#98)', () => {
           message: expect.stringContaining(`${field} "Britain"`),
           data: {
             reason: 'invalid_filter',
-            recovery: { hint: expect.stringMatching(/exact titles?, or enum names?/) },
+            recovery: { hint: expect.stringMatching(/titles, or enum names.*ignore accents/) },
           },
         });
         expect(result.content).toContainEqual({

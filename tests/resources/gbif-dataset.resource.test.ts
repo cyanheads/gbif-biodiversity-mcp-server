@@ -45,6 +45,9 @@ describe('gbifDatasetResource', () => {
     mockCount.mockResolvedValue(undefined);
     vi.mocked(getGbifService).mockReturnValue({
       getDataset: mockGetDataset,
+      getDatasetPublisher: vi
+        .fn()
+        .mockResolvedValue({ key: '28eb1a3f-1c15-4a95-931a-4af90ecb574d' }),
       getDatasetOccurrenceCount: mockCount,
     } as never);
   });
@@ -465,7 +468,7 @@ describe('gbifDatasetResource', () => {
     expect(body.error.code).toBe(JsonRpcErrorCode.InvalidParams);
     expect(body.error.data.reason).toBe('invalid_filter');
     expect(body.error.data.recovery.hint).toBe(
-      "Address the resource with the 8-4-4-4-12 hex UUID exactly as gbif_search_datasets returns it, or as it appears in an occurrence record's datasetKey field.",
+      'Address the resource with the 8-4-4-4-12 hex UUID from gbif_search_datasets or an occurrence record’s datasetKey. To resolve a DOI, pass it as doi to gbif_search_datasets.',
     );
     expect(mockGetDataset).not.toHaveBeenCalled();
   });

@@ -4,6 +4,8 @@ import { createCounter } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 
 type ReadTool =
+  | 'gbif_get_species'
+  | 'gbif_search_gadm_areas'
   | 'gbif_search_occurrences'
   | 'gbif_occurrence_facets'
   | 'gbif_get_dataset'

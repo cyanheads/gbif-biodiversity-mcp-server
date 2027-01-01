@@ -27,7 +27,14 @@ import {
   type RawTemporalCoverage,
   TYPE_STATUS_VALUES,
 } from '@/services/gbif/types.js';
-import { countryValue } from './country-filters.js';
+import { countryValue, normalizeCountryFilters } from './country-filters.js';
+import {
+  CONTINENTS,
+  continentCode,
+  LIFE_STAGES,
+  SEXES,
+  validStartDay,
+} from './occurrence-dimensions.js';
 
 /** After schema validation only optional text filters can be empty. Preserve array members and whitespace for validation. */
 export function omitEmptyFilters<T extends object>(input: T): T {
@@ -70,7 +77,7 @@ export const occurrenceScopeSchema = z
 
 /**
  * Preserve supplied filter bytes and false/zero values; controls never enter the
- * scope. The one exception is `typeStatus` and `establishmentMeans`: each echoes
+ * scope. Each controlled vocabulary echoes
  * the concept it was matched to, in GBIF's spelling, because that concept is what
  * was sent and what the scope has to describe — `" holotype "` echoes `Holotype`.
  */
@@ -84,7 +91,7 @@ export function occurrenceScope(input: OccurrenceFilterInput) {
 /**
  * The filter set to send upstream for a tool's parsed filter fields. GBIF has no
  * term meaning "either", so `ANY` resolves to sending no `occurrenceStatus` at all,
- * and `typeStatus` and `establishmentMeans` go out as their concepts' own spelling.
+ * and controlled vocabularies go out in GBIF's spelling.
  * Callers pass their filter fields with the controls (limit, facet, …) already
  * destructured off; the service forwards only filter keys regardless. Run
  * `occurrenceFilterViolation` first: a concept value it would reject throws here.
@@ -97,7 +104,13 @@ export function occurrenceFilters({
 }: OccurrenceFilterInput): OccurrenceFilters {
   return {
     ...filters,
-    ...occurrenceConcepts({ typeStatus, establishmentMeans }),
+    ...occurrenceConcepts({
+      typeStatus,
+      establishmentMeans,
+      continent: filters.continent,
+      lifeStage: filters.lifeStage,
+      sex: filters.sex,
+    }),
     ...(occurrenceStatus !== 'ANY' && { occurrenceStatus }),
   };
 }
@@ -110,7 +123,13 @@ const foldConcepts = <T extends string>(concepts: readonly T[]): ReadonlyMap<str
   new Map(concepts.map((concept) => [concept.toLowerCase(), concept]));
 const TYPE_STATUS_CONCEPTS = foldConcepts(TYPE_STATUS_VALUES);
 const ESTABLISHMENT_MEANS_CONCEPTS = foldConcepts(ESTABLISHMENT_MEANS_VALUES);
+const CONTINENT_CODES = foldConcepts(CONTINENTS);
+const LIFE_STAGE_CONCEPTS = foldConcepts(LIFE_STAGES);
+const SEX_CONCEPTS = foldConcepts(SEXES);
 const CONCEPT_FILTERS = [
+  ['continent', 'Continent', CONTINENT_CODES],
+  ['lifeStage', 'LifeStage', LIFE_STAGE_CONCEPTS],
+  ['sex', 'Sex', SEX_CONCEPTS],
   ['typeStatus', 'TypeStatus', TYPE_STATUS_CONCEPTS],
   ['establishmentMeans', 'EstablishmentMeans', ESTABLISHMENT_MEANS_CONCEPTS],
 ] as const;
@@ -141,15 +160,24 @@ function knownConcepts<T extends string>(
   return Array.isArray(value) ? value.map(resolve) : resolve(value);
 }
 
-/** The supplied `typeStatus` and `establishmentMeans`, each as the concept it names. */
+type ConceptField = (typeof CONCEPT_FILTERS)[number][0];
+
+/** Canonicalize each supplied vocabulary member without changing the shape of a union. */
 function occurrenceConcepts({
+  continent,
+  lifeStage,
+  sex,
   typeStatus,
   establishmentMeans,
-}: Pick<OccurrenceFilterInput, 'typeStatus' | 'establishmentMeans'>): Pick<
-  OccurrenceFilters,
-  'typeStatus' | 'establishmentMeans'
-> {
+}: Pick<OccurrenceFilterInput, ConceptField>): Pick<OccurrenceFilters, ConceptField> {
   return {
+    ...(continent !== undefined && {
+      continent: knownConcepts(CONTINENT_CODES, 'continent', continent),
+    }),
+    ...(lifeStage !== undefined && {
+      lifeStage: knownConcepts(LIFE_STAGE_CONCEPTS, 'lifeStage', lifeStage),
+    }),
+    ...(sex !== undefined && { sex: knownConcepts(SEX_CONCEPTS, 'sex', sex) }),
     ...(typeStatus !== undefined && {
       typeStatus: knownConcepts(TYPE_STATUS_CONCEPTS, 'typeStatus', typeStatus),
     }),
@@ -285,12 +313,15 @@ function geoDistanceViolation(value: string): string | undefined {
  */
 const GADM_GID = /^[A-Z0-9._]+$/;
 
+/** GIDs supplied to area lookups must start with a letter, including irregular codes like Z01. */
+export const GADM_KEY = /^[A-Z][A-Z0-9._]*$/;
+
 /**
- * The characters a Catalogue of Life key is built from — `3WSJV`, `N`, `8288` — which
+ * Catalogue of Life keys for occurrences include dotted BOLD and UNITE identifiers — which
  * GBIF matches case-sensitively. One anchored character class, so the scan is linear
  * in the input.
  */
-const COL_TAXON_KEY = /^[0-9A-Z]+$/;
+const COL_TAXON_KEY = /^[0-9A-Z]+(?:\.[0-9A-Z]+)*$/;
 
 /** True when `value` has the shape of a Catalogue of Life taxon key. */
 export function isColTaxonKey(value: string): boolean {
@@ -340,6 +371,11 @@ export function occurrenceFilterViolation(
 ): string | undefined {
   const colKeys = [input.checklistTaxonKey ?? []].flat();
   const blank = firstBlankFilter({
+    q: input.q,
+    verbatimScientificName: input.verbatimScientificName,
+    continent: input.continent,
+    lifeStage: input.lifeStage,
+    sex: input.sex,
     scientificName: input.scientificName,
     stateProvince: input.stateProvince,
     decimalLatitude: input.decimalLatitude,
@@ -361,6 +397,8 @@ export function occurrenceFilterViolation(
     checklistTaxonKey: input.checklistTaxonKey,
   });
   if (blank) return `${blank} was supplied blank. Omit the field or supply a nonblank value.`;
+  if (input.startDayOfYear !== undefined && !validStartDay(input.startDayOfYear))
+    return 'startDayOfYear must be a day from 1 to 366 or an ordered range such as "60,150", "*,150" or "60,*".';
   for (const field of BARE_STAR_FIELDS) {
     const value = input[field];
     const star = typeof value === 'string' ? bareStarViolation(field, value) : undefined;
@@ -383,7 +421,7 @@ export function occurrenceFilterViolation(
     return `gadmGid "${input.gadmGid}" is not a GADM GID: a GID holds only uppercase letters, digits, dots, and underscores (ESP, ESP.1_1, ESP.1.5_1), and GBIF matches any other form against nothing.`;
   const badColKey = colKeys.find((key) => !isColTaxonKey(key));
   if (badColKey !== undefined)
-    return `checklistTaxonKey "${badColKey}" is not a Catalogue of Life key: a key holds only uppercase letters and digits (3WSJV, 8288), and GBIF matches it case-sensitively, so a lowercase form matches nothing.`;
+    return `checklistTaxonKey "${badColKey}" is not a Catalogue of Life key: a key uses uppercase letters and digits with optional separating dots (3WSJV, 8288, BOLD.ACV6643), and GBIF matches it case-sensitively, so a lowercase form matches nothing.`;
   const colChecklist = input.checklistKey === COL_XR_CHECKLIST_KEY;
   const taxonKey = Array.isArray(input.taxonKey) ? input.taxonKey[0] : input.taxonKey;
   if (colChecklist && taxonKey !== undefined)
@@ -401,6 +439,16 @@ export function occurrenceFilterViolation(
     }
   }
   return;
+}
+
+/** Validate before resolving countries so all occurrence tools report the same first error. */
+export function validateOccurrenceFilters(
+  input: OccurrenceFilterInput,
+  fail: (message: string) => Error,
+) {
+  const violation = occurrenceFilterViolation(input);
+  if (violation) throw fail(violation);
+  return normalizeCountryFilters(input, fail);
 }
 
 /**
@@ -466,6 +514,39 @@ export const taxonKeyFilter = () =>
  */
 export function sharedOccurrenceFilterFields() {
   return {
+    q: z
+      .string()
+      .optional()
+      .describe(
+        'Full-text search for mentions across indexed fields, such as roadkill in sampling protocols. GBIF can match any term even inside quotes. Case can fold while accents matter. Do not rely on phrases, Boolean operators or wildcards. An empty string omits the filter. Whitespace alone is invalid.',
+      ),
+    verbatimScientificName: z
+      .string()
+      .optional()
+      .describe(
+        'Whole indexed publisher name, ignoring case. Authorship matters, × differs from x and * does not expand. Use a VERBATIM_SCIENTIFIC_NAME bucket unchanged. The displayed verbatimScientificName can differ from the index. An empty string omits the filter. Whitespace alone is invalid.',
+      ),
+    continent: oneOrMany(() => z.string().overwrite(continentCode))
+      .optional()
+      .describe(
+        `One GBIF continent code or an array matching any member (${CONTINENTS.join(', ')}). A country can span continents. Codes ignore case and outer spaces. North America and South America also accept spaces, hyphens, periods or no separator. An empty string omits the filter. Blank members are invalid.`,
+      ),
+    lifeStage: oneOrMany(() => z.string())
+      .optional()
+      .describe(
+        'One GBIF LifeStage concept or an array matching any member. Broader concepts include narrower ones, so Larva includes Caterpillar. Use LIFE_STAGE buckets. Case and outer spaces are ignored. An empty string omits the filter. Blank members are invalid.',
+      ),
+    sex: oneOrMany(() => z.string())
+      .optional()
+      .describe(
+        `One GBIF Sex concept or an array matching any member (${SEXES.join(', ')}). Case and outer spaces are ignored. An empty string omits the filter. Blank members are invalid.`,
+      ),
+    startDayOfYear: z
+      .union([z.number().describe('Day number.'), z.string().describe('Day number or range.')])
+      .optional()
+      .describe(
+        'Start of the recorded event as day 1–366 or an inclusive range ("60,150", "*,150" or "60,*"). A month-long event can count on its first day. An empty string omits the filter.',
+      ),
     isInCluster: z
       .boolean()
       .optional()
@@ -486,7 +567,7 @@ export function sharedOccurrenceFilterFields() {
     checklistTaxonKey: oneOrMany(() => z.string(), TAXON_KEY_LIMIT)
       .optional()
       .describe(
-        `Catalogue of Life taxon key, such as 3WSJV (Lynx pardinus), to scope to that taxon and every descendant, or an array of up to ${TAXON_KEY_LIMIT} keys to scope to any of them — the checklistTaxonKey gbif_match_species or gbif_bulk_match_species returns under the same checklistKey, or a KINGDOM_KEY through SPECIES_KEY bucket of gbif_occurrence_facets under it. Requires checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b, and goes to GBIF as its taxonKey. Uppercase letters and digits only, matched case-sensitively; a digit-only key such as 8288 (the genus Tringa) is not the Backbone taxonKey of the same spelling, which names an unrelated taxon. An empty string leaves this filter unset. Whitespace, empty arrays and blank array members are invalid.`,
+        `Catalogue of Life taxon key, such as 3WSJV (Lynx pardinus), to scope to that taxon and every descendant, or an array of up to ${TAXON_KEY_LIMIT} keys to scope to any of them — the checklistTaxonKey gbif_match_species or gbif_bulk_match_species returns under the same checklistKey, or a KINGDOM_KEY through SPECIES_KEY bucket of gbif_occurrence_facets under it. Requires checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b, and goes to GBIF as its taxonKey. Uppercase letters and digits with optional separating dots (BOLD.ACV6643, SH0156900.10FU), matched case-sensitively; a digit-only key such as 8288 (the genus Tringa) is not the Backbone taxonKey of the same spelling, which names an unrelated taxon. An empty string leaves this filter unset. Whitespace, empty arrays and blank array members are invalid.`,
       ),
     decimalLatitude: z
       .string()
@@ -557,7 +638,7 @@ export function sharedOccurrenceFilterFields() {
       .string()
       .optional()
       .describe(
-        "GADM administrative-area GID at any level: country (ESP), state or province (ESP.1_1), county or district (ESP.1.5_1), or municipality (ESP.1.6.3_1). GBIF derives a record's GIDs from its coordinates, so records without coordinates match none, and the unit can differ from the verbatim stateProvince the record carries. Matched exactly and case-sensitively, and a GID holds only uppercase letters, digits, dots, and underscores — any other character is rejected. Take one from a GADM_LEVEL_0_GID, GADM_LEVEL_1_GID, GADM_LEVEL_2_GID, or GADM_LEVEL_3_GID facet on gbif_occurrence_facets, or from the gadm field of gbif_get_occurrence; a well-formed GID GBIF does not hold matches zero records rather than erroring. An empty string leaves this filter unset. Whitespace alone is invalid.",
+        "GADM administrative-area GID at any level: country (ESP), state or province (ESP.1_1), county or district (ESP.1.5_1), or municipality (ESP.1.6.3_1). GBIF derives a record's GIDs from its coordinates, so records without coordinates match none, and the unit can differ from the verbatim stateProvince the record carries. Matched exactly and case-sensitively, and a GID holds only uppercase letters, digits, dots, and underscores — any other character is rejected. Search for a local area name with gbif_search_gadm_areas. Alternatively use a GADM_LEVEL_0_GID, GADM_LEVEL_1_GID, GADM_LEVEL_2_GID, or GADM_LEVEL_3_GID facet on gbif_occurrence_facets, or from the gadm field of gbif_get_occurrence; a well-formed GID GBIF does not hold matches zero records rather than erroring. An empty string leaves this filter unset. Whitespace alone is invalid.",
       ),
     catalogNumber: z
       .string()
@@ -703,14 +784,8 @@ export function overPaginationCapNotice(totalCount: number): string | undefined 
  * Agent-facing guidance when a query that carried `stateProvince` matched nothing,
  * or `undefined` otherwise.
  *
- * `stateProvince` is the one occurrence filter with no vocabulary behind it. GBIF
- * matches the verbatim string each dataset recorded — exactly, case-sensitively,
- * with only surrounding whitespace trimmed — and answers a value it does not hold
- * with 200 and zero records rather than an error. So a zero here is ambiguous in a
- * way no other filter's is: on one measured scope `England` matches 47,672,439
- * records while `england` and `ENGLAND` each match none, and nothing in the
- * response separates the typo from a region that genuinely holds nothing. Naming
- * the filter on an empty result is what lets the caller tell the two apart.
+ * GBIF matches stateProvince case-sensitively. England and england can each
+ * have records, and zero results cannot distinguish a typo from an empty region.
  *
  * Scoped to an empty result on purpose. A value that matched is self-evidently
  * recognized, and repeating the caveat on every non-empty response would be noise.
@@ -742,7 +817,7 @@ export function gadmGidNoMatchNotice(
   matched: number,
 ): string | undefined {
   if (!gadmGid?.trim() || matched > 0) return;
-  return `Nothing matched, and gadmGid "${gadmGid}" was applied. GBIF matches a GID exactly and answers one it does not hold with zero records instead of an error, so this result does not distinguish a GID that names no GADM unit from a unit with no records in this scope; GIDs come from each record's coordinates, so records without coordinates never match. Take a GID from a GADM_LEVEL_0_GID, GADM_LEVEL_1_GID, GADM_LEVEL_2_GID, or GADM_LEVEL_3_GID facet from gbif_occurrence_facets over the same scope without gadmGid, or from the gadm field of gbif_get_occurrence, and pass it back unchanged.`;
+  return `Nothing matched, and gadmGid "${gadmGid}" was applied. GBIF matches a GID exactly and answers one it does not hold with zero records instead of an error, so this result does not distinguish a GID that names no GADM unit from a unit with no records in this scope; GIDs come from each record's coordinates, so records without coordinates never match. Check the area with gbif_search_gadm_areas. Take a GID from a GADM_LEVEL_0_GID, GADM_LEVEL_1_GID, GADM_LEVEL_2_GID, or GADM_LEVEL_3_GID facet from gbif_occurrence_facets over the same scope without gadmGid, or from the gadm field of gbif_get_occurrence, and pass it back unchanged.`;
 }
 
 /**
@@ -934,8 +1009,10 @@ export type MatchedTaxon = {
   acceptedName?: string;
   /** The accepted taxon's classification at the seven principal ranks. */
   classification: { [R in ClassificationRank]?: string };
-  /** Catalogue of Life can carry the caller's kingdom hint at DOMAIN instead. */
-  domain?: string;
+  /** Catalogue of Life ancestors above KINGDOM, including unranked roots. */
+  kingdomAncestors?: string[];
+  iucnRedListCategory?: string;
+  iucnTaxonId?: string;
   /** Backbone rank keys; empty under the Catalogue of Life, whose rank keys are not surfaced. */
   classificationKeys: { [R in ClassificationRank as `${R}Key`]?: number };
 };
@@ -1015,7 +1092,17 @@ export function fromChecklistMatch(raw: RawChecklistSpeciesMatch): SpeciesMatch 
   const matched = usage.key;
   const value = acceptedUsage?.key ?? matched;
   const acceptedName = value === matched ? undefined : (acceptedUsage?.canonicalName ?? undefined);
-  const domain = raw.classification?.find((node) => node.rank === 'DOMAIN')?.name;
+  const kingdomIndex = raw.classification?.findIndex((node) => node.rank === 'KINGDOM') ?? -1;
+  const kingdomAncestors =
+    kingdomIndex > 0
+      ? raw.classification?.slice(0, kingdomIndex).flatMap((node) => (node.name ? [node.name] : []))
+      : undefined;
+  const iucn =
+    usage.rank === 'SPECIES'
+      ? raw.additionalStatus?.find(
+          (entry) => entry.datasetAlias === 'IUCN' && entry.sourceId?.trim(),
+        )
+      : undefined;
   return {
     kind: 'match',
     taxon: {
@@ -1026,7 +1113,9 @@ export function fromChecklistMatch(raw: RawChecklistSpeciesMatch): SpeciesMatch 
       canonicalName: usage.canonicalName ?? undefined,
       rank: usage.rank ?? undefined,
       status: usage.status ?? undefined,
-      ...(domain && { domain }),
+      ...(kingdomAncestors && { kingdomAncestors }),
+      ...(iucn?.sourceId && { iucnTaxonId: iucn.sourceId }),
+      ...(iucn?.statusCode && { iucnRedListCategory: iucn.statusCode }),
       ...(acceptedName !== undefined && { acceptedName }),
       classification: Object.fromEntries(
         CLASSIFICATION_RANKS.flatMap((r) => {
@@ -1059,11 +1148,16 @@ export async function matchName(
 export function kingdomMismatch(
   requested: string | undefined,
   kingdom: string | undefined,
-  domain?: string,
+  ancestors?: string[],
 ): string | undefined {
   const hint = requested?.trim().toLowerCase();
   const actual = kingdom?.trim();
-  if (!hint || !actual || actual.toLowerCase() === hint || domain?.trim().toLowerCase() === hint) {
+  if (
+    !hint ||
+    !actual ||
+    actual.toLowerCase() === hint ||
+    ancestors?.some((name) => name.trim().toLowerCase() === hint)
+  ) {
     return;
   }
   return `Kingdom mismatch. GBIF returned ${actual}, which differs from the supplied kingdom. Check the kingdom before using this result.`;

@@ -6,11 +6,11 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { CHECKLIST_KEY_VALUES, COL_XR_CHECKLIST_KEY } from '@/services/gbif/types.js';
+import { higherRankGuidance, tieGuidance } from '../match-guidance.js';
+import { speciesStatusFields } from '../species-status.js';
 import {
   blankTextFilterViolation,
   escapeMarkdownText,
-  higherRankNote,
-  isAmbiguousMatchNote,
   kingdomMismatch,
   type MatchedTaxon,
   matchKeyFields,
@@ -22,9 +22,7 @@ import {
 /**
  * One notice for the match: a later enrich.notice() call replaces an earlier one, and a
  * higher-rank match on a synonym (Nyctea xyzzyqq → genus Nyctea → Bubo) needs both
- * disclosures. Only a Backbone key is pointed at the occurrence tools, which take
- * Backbone integers, and at gbif_get_species, which takes integer usage keys: a
- * Catalogue of Life key is a string that fits neither.
+ * disclosures. Use each key with the input for its checklist.
  */
 function matchNotice(
   name: string,
@@ -35,9 +33,7 @@ function matchNotice(
   const backbone = key.field === 'taxonKey';
   const notices: string[] = [];
   if (matchType === 'HIGHERRANK') {
-    notices.push(
-      `${higherRankNote(name, taxon)} If a narrower taxon was meant, check the spelling; with strict: true GBIF matches the name itself or answers no_match, never a taxon above it.`,
-    );
+    notices.push(higherRankGuidance(name, taxon, false));
   }
   if (key.matched !== undefined) {
     if (matchType === 'HIGHERRANK') {
@@ -59,7 +55,7 @@ function matchNotice(
       );
     }
   }
-  const mismatch = kingdomMismatch(kingdom, taxon.classification.kingdom, taxon.domain);
+  const mismatch = kingdomMismatch(kingdom, taxon.classification.kingdom, taxon.kingdomAncestors);
   if (mismatch) notices.push(mismatch);
   return notices.length > 0 ? notices.join(' ') : undefined;
 }
@@ -67,7 +63,7 @@ function matchNotice(
 export const gbifMatchSpecies = tool('gbif_match_species', {
   title: 'Match Species Name',
   description:
-    "Match a scientific name against the GBIF backbone taxonomy. Returns the best-matching taxon with full classification and a confidence score (0–100). This is the mandatory first step for any GBIF workflow — it returns the backbone taxonKey required by gbif_search_occurrences, gbif_count_occurrences, and gbif_occurrence_facets. When the name GBIF matched is a synonym — the queried name, or the higher taxon a HIGHERRANK match falls back to — taxonKey is the accepted taxon it resolves to and matchedTaxonKey carries the synonym's own key; occurrence counts differ sharply between the two, so pass taxonKey. acceptedName names that accepted taxon whenever GBIF's answer does. matchType HIGHERRANK is GBIF's label for a match made at a higher rank: a misspelled or unknown species falls back to its genus or even its kingdom, at a confidence that can exceed 90, and a bare genus name carries the label too, matched as that genus. taxonKey then covers that whole taxon, or its accepted taxon when it is a synonym, and a notice names it. Below confidence 80, the match should be reviewed. matchType NONE means no usable match was found — try removing the strict flag or broadening the name; when GBIF reports several equal matches, as for a genus name shared by an animal and a plant, set kingdom to pick one. GBIF no longer updates the backbone, so a name described or revised since its last build falls back to a higher taxon there; checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b matches against the Catalogue of Life eXtended Release instead, GBIF's current taxonomy, and returns its keys as strings in checklistTaxonKey and checklistMatchedTaxonKey with no taxonKey or rank keys — they are not backbone keys, and no tool that takes a numeric taxonKey can use them, but gbif_search_occurrences, gbif_count_occurrences, and gbif_occurrence_facets take checklistTaxonKey under that name, with checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b.",
+    "Match a scientific name against the GBIF backbone taxonomy. Returns the best-matching taxon with full classification and a confidence score (0–100). This is the mandatory first step for any GBIF workflow — it returns the backbone taxonKey required by gbif_search_occurrences, gbif_count_occurrences, and gbif_occurrence_facets. When the name GBIF matched is a synonym — the queried name, or the higher taxon a HIGHERRANK match falls back to — taxonKey is the accepted taxon it resolves to and matchedTaxonKey carries the synonym's own key; occurrence counts differ sharply between the two, so pass taxonKey. acceptedName names that accepted taxon whenever GBIF's answer does. matchType HIGHERRANK is GBIF's label for a match made at a higher rank: a misspelled or unknown species falls back to its genus or even its kingdom, at a confidence that can exceed 90, and a bare genus name carries the label too, matched as that genus. taxonKey then covers that whole taxon, or its accepted taxon when it is a synonym, and a notice names it. Below confidence 80, the match should be reviewed. matchType NONE means no usable match was found — try removing the strict flag or broadening the name; when GBIF reports several equal matches, use rank or kingdom to disambiguate. GBIF no longer updates the backbone, so a name described or revised since its last build falls back to a higher taxon there; checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b matches against the Catalogue of Life eXtended Release instead, GBIF's current taxonomy, and returns its keys as strings in checklistTaxonKey and checklistMatchedTaxonKey with no taxonKey or rank keys — gbif_get_species accepts checklistTaxonKey directly. Catalogue of Life species matches include IUCN data when GBIF supplies a source ID. The occurrence tools gbif_search_occurrences, gbif_count_occurrences, and gbif_occurrence_facets take checklistTaxonKey under that name, with checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     name: scientificNameInput.describe(
@@ -123,6 +119,7 @@ export const gbifMatchSpecies = tool('gbif_match_species', {
       .describe(
         'Catalogue of Life key of the name that actually matched. Present only when it differs from checklistTaxonKey — that is, when a synonym was resolved to its accepted taxon.',
       ),
+    ...speciesStatusFields,
     acceptedName: z
       .string()
       .optional()
@@ -193,7 +190,7 @@ export const gbifMatchSpecies = tool('gbif_match_species', {
       .string()
       .optional()
       .describe(
-        'Names the taxon and rank a HIGHERRANK match covers and explains any synonym resolution. Also flags a returned kingdom that differs from the hint unless the hint matches the Catalogue of Life domain. Absent when none applies.',
+        'Names the taxon and rank a HIGHERRANK match covers and explains any synonym resolution. Also flags a returned kingdom that differs from the hint unless the hint names any Catalogue of Life ancestor above kingdom. Absent when none applies.',
       ),
   },
 
@@ -203,7 +200,7 @@ export const gbifMatchSpecies = tool('gbif_match_species', {
       code: JsonRpcErrorCode.NotFound,
       when: "matchType is NONE — no candidate met the match threshold, or several equal candidates tied; the message then carries GBIF's note.",
       recovery:
-        'Try a broader name, remove the strict flag, set kingdom when GBIF reports several equal matches, or search with gbif_search_species instead.',
+        'Try a broader name, remove the strict flag, set rank or kingdom for a tie, or search with gbif_search_species instead.',
     },
     {
       reason: 'invalid_filter',
@@ -224,27 +221,15 @@ export const gbifMatchSpecies = tool('gbif_match_species', {
     const violation = blankTextFilterViolation({ kingdom: input.kingdom });
     if (violation) throw ctx.fail('invalid_filter', violation);
 
-    const answer = await matchName(
-      {
-        name: input.name,
-        strict: input.strict,
-        ...(input.kingdom !== undefined && { kingdom: input.kingdom }),
-        ...(input.rank && { rank: input.rank }),
-      },
-      input.checklistKey,
-      ctx,
-    );
-
+    const query = {
+      name: input.name,
+      strict: input.strict,
+      ...(input.kingdom !== undefined && { kingdom: input.kingdom }),
+      ...(input.rank && { rank: input.rank }),
+    };
+    const answer = await matchName(query, input.checklistKey, ctx);
     if (answer.kind === 'none') {
-      /**
-       * GBIF's note is the only explanation a NONE carries. On a tie ("Multiple equal
-       * matches for Oenanthe" — a bird genus and a plant genus) kingdom is the lever on
-       * this call that picks one, so the retry is offered only while kingdom is unset.
-       */
-      const retry =
-        isAmbiguousMatchNote(answer.note) && input.kingdom === undefined
-          ? ' Retry with kingdom set (such as Animalia or Plantae) to choose between them.'
-          : '';
+      const retry = await tieGuidance(answer.note, query, input.checklistKey, false, ctx);
       const gbifNote = answer.note ? ` — GBIF reported "${answer.note}".${retry}` : '';
       const checklist =
         input.checklistKey === COL_XR_CHECKLIST_KEY ? 'Catalogue of Life' : 'backbone';
@@ -257,6 +242,8 @@ export const gbifMatchSpecies = tool('gbif_match_species', {
 
     return {
       ...matchKeyFields(taxon.key),
+      ...(taxon.iucnRedListCategory && { iucnRedListCategory: taxon.iucnRedListCategory }),
+      ...(taxon.iucnTaxonId && { iucnTaxonId: taxon.iucnTaxonId }),
       ...(taxon.acceptedName !== undefined && { acceptedName: taxon.acceptedName }),
       scientificName: taxon.scientificName,
       canonicalName: taxon.canonicalName,
@@ -292,6 +279,10 @@ export const gbifMatchSpecies = tool('gbif_match_species', {
     if (result.acceptedName) {
       lines.push(`**Accepted name:** ${escapeMarkdownText(result.acceptedName)}`);
     }
+    if (result.iucnRedListCategory)
+      lines.push(`**IUCN Red List:** ${escapeMarkdownText(result.iucnRedListCategory)}`);
+    if (result.iucnTaxonId)
+      lines.push(`**IUCN taxon ID:** ${escapeMarkdownText(result.iucnTaxonId)}`);
     if (result.rank) lines.push(`**Rank:** ${result.rank}`);
     if (result.status) lines.push(`**Status:** ${result.status}`);
     if (result.matchType) lines.push(`**Match type:** ${result.matchType}`);

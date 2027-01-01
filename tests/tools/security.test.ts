@@ -61,25 +61,22 @@ describe('Input injection — string parameters do not crash handlers', () => {
   });
 
   for (const injection of INJECTION_STRINGS) {
-    /**
-     * gbif_search_occurrences takes no free-text `q` — Zod strips unknown keys, so
-     * probing one would leave the injection string outside the parsed input and the
-     * assertion would hold against any implementation. scientificName is the tool's
-     * free-text field, so the string actually reaches the handler.
-     */
-    it(`gbif_search_occurrences survives scientificName="${injection.slice(0, 30)}"`, async () => {
-      const ctx = createMockContext({ errors: gbifSearchOccurrences.errors });
-      const input = gbifSearchOccurrences.input.parse({ scientificName: injection });
-      expect(input.scientificName).toBe(injection);
+    it.each(['scientificName', 'q'] as const)(
+      `gbif_search_occurrences survives %s="${injection.slice(0, 30)}"`,
+      async (field) => {
+        const ctx = createMockContext({ errors: gbifSearchOccurrences.errors });
+        const input = gbifSearchOccurrences.input.parse({ [field]: injection });
+        expect(input[field]).toBe(injection);
 
-      // Must not throw — the service mock returns empty results
-      const result = await gbifSearchOccurrences.handler(input, ctx);
-      expect(result.occurrences).toBeDefined();
-      expect(mockSearch).toHaveBeenCalledWith(
-        expect.objectContaining({ scientificName: injection }),
-        ctx,
-      );
-    });
+        // Must not throw — the service mock returns empty results
+        const result = await gbifSearchOccurrences.handler(input, ctx);
+        expect(result.occurrences).toBeDefined();
+        expect(mockSearch).toHaveBeenCalledWith(
+          expect.objectContaining({ [field]: injection }),
+          ctx,
+        );
+      },
+    );
 
     it(`gbif_search_species survives q="${injection.slice(0, 30)}"`, async () => {
       const ctx = createMockContext({ errors: gbifSearchSpecies.errors });
@@ -235,6 +232,7 @@ describe('Whitespace-only filters reject before reaching GBIF', () => {
       def: gbifSearchOccurrences,
       extra: {},
       fields: {
+        q: 'moths',
         scientificName: 'Parus major',
         stateProvince: 'England',
         decimalLatitude: '50,52',
@@ -261,6 +259,7 @@ describe('Whitespace-only filters reject before reaching GBIF', () => {
       def: gbifCountOccurrences,
       extra: {},
       fields: {
+        q: 'moths',
         scientificName: 'Parus major',
         stateProvince: 'England',
         decimalLatitude: '50,52',
@@ -287,6 +286,7 @@ describe('Whitespace-only filters reject before reaching GBIF', () => {
       def: gbifOccurrenceFacets,
       extra: { facet: 'COUNTRY' },
       fields: {
+        q: 'moths',
         scientificName: 'Parus major',
         decimalLatitude: '50,52',
         decimalLongitude: '-2,-1',
@@ -314,7 +314,12 @@ describe('Whitespace-only filters reject before reaching GBIF', () => {
       extra: {},
       fields: { q: 'Aves', kingdom: 'Animalia', family: 'Paridae', genus: 'Parus' },
     },
-    { name: 'gbif_search_datasets', def: gbifSearchDatasets, extra: {}, fields: { q: 'moths' } },
+    {
+      name: 'gbif_search_datasets',
+      def: gbifSearchDatasets,
+      extra: {},
+      fields: { q: 'moths', doi: '10.15468/aomfnb' },
+    },
     {
       name: 'gbif_search_publishers',
       def: gbifSearchPublishers,
@@ -430,6 +435,12 @@ describe('country filters reject unknown values before calling GBIF', () => {
       extra: {},
       fields: ['publishingCountry'],
     },
+    {
+      name: 'gbif_search_publishers',
+      def: gbifSearchPublishers,
+      extra: {},
+      fields: ['country'],
+    },
   ] as const;
 
   for (const { name, def, extra, fields } of countryInputs) {
@@ -440,8 +451,8 @@ describe('country filters reject unknown values before calling GBIF', () => {
         'UK',
         '840',
         'XX',
-        'gb ',
-        ' GB',
+        'G.B.',
+        'G B',
         'G',
         ' ',
       ]) {
@@ -468,13 +479,7 @@ describe('country filters reject unknown values before calling GBIF', () => {
   }
 });
 
-/**
- * #50, #51 — the registry route behind `gbif_search_publishers` is `/organization`,
- * which resolves the *parsed* country rather than matching the stored string: `gb`,
- * `gbr`, and `GBR` each return the same 223 organizations as `GB`, and `USA` the
- * same 499 as `US`. There is no silent zero to close, so this tool continues to defer country resolution to GBIF.
- */
-describe('gbif_search_publishers.country stays unconstrained', () => {
+describe('gbif_search_publishers.country retains registry code forms', () => {
   for (const form of ['gb', 'GBR', 'gbr', 'Gb']) {
     it(`accepts "${form}", which the registry resolves to the same organizations as "GB"`, () => {
       const parsed = gbifSearchPublishers.input.parse({ country: form });

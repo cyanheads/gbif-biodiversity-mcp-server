@@ -1,5 +1,5 @@
 /**
- * @fileoverview Search GBIF datasets by keyword, type, country, publishing
+ * @fileoverview Search GBIF datasets by DOI, keyword, type, country, publishing
  * organization, or hosting organization.
  * @module mcp-server/tools/definitions/gbif-search-datasets
  */
@@ -7,6 +7,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getGbifService } from '@/services/gbif/gbif-service.js';
+import { searchCount } from '@/services/gbif/search-count.js';
 import { COUNTRY_FILTER_FORMS, countryValue, normalizeCountryFilters } from '../country-filters.js';
 import { clampReadLimit, readLimitSchema } from '../read-limits.js';
 import {
@@ -23,6 +24,23 @@ import {
  * sum is checked before the request.
  */
 const DATASET_SEARCH_CEILING = 125_000;
+
+/** The index matches bare lowercase identifiers. Only resolver URLs carry URL encoding. */
+function datasetDoi(value: string): string | undefined {
+  let doi = value.trim();
+  const resolver = /^https?:\/\/(?:dx\.)?doi\.org\//i.exec(doi);
+  if (resolver) {
+    try {
+      doi = decodeURIComponent(doi.slice(resolver[0].length).split(/[?#]/, 1)[0] ?? '');
+    } catch (error) {
+      if (error instanceof URIError) return;
+      throw error;
+    }
+  } else {
+    doi = doi.replace(/^doi:/i, '').trimStart();
+  }
+  return /^10\.\d+\/\S+$/.test(doi) ? doi.toLowerCase() : undefined;
+}
 
 /**
  * Guidance when more datasets match than the ceiling lets a caller page to, or
@@ -52,9 +70,20 @@ function buildNotice(args: {
   datasetCount: number;
   offset: number;
   bothOrgFilters: boolean;
+  doi: string | undefined;
+  hasOtherFilters: boolean;
 }): string | undefined {
   const { totalCount, datasetCount, offset, bothOrgFilters } = args;
   if (totalCount === 0) {
+    if (args.doi) {
+      const guidance = ['No indexed dataset matched this DOI under the supplied filters.'];
+      if (args.doi.startsWith('10.15468/dl.'))
+        guidance.push('GBIF download DOIs identify downloads, which this tool cannot open.');
+      if (args.hasOtherFilters) guidance.push('Remove the other filters to search by DOI alone.');
+      if (bothOrgFilters)
+        guidance.push('GBIF intersects publishingOrg and hostingOrg, so both must match.');
+      return guidance.join(' ');
+    }
     return bothOrgFilters
       ? 'No datasets matched, and publishingOrg and hostingOrg were both applied. GBIF intersects them, so only a dataset one organization published and the other serves can match — drop whichever of the two is not the question. Otherwise try a shorter keyword or remove the type or country filter.'
       : 'No datasets matched. Try a shorter keyword, remove the type or country filter, or drop the organization filter — publishingOrg matches only datasets an organization published, hostingOrg only those its installation serves.';
@@ -68,22 +97,21 @@ function buildNotice(args: {
 export const gbifSearchDatasets = tool('gbif_search_datasets', {
   title: 'Search Datasets',
   description:
-    'Search GBIF datasets by keyword, type, publishing country, ' +
-    'publishing organization, or hosting organization. ' +
-    'The two organization filters answer different questions — publishingOrg matches the ' +
-    'organization whose data it is, hostingOrg the organization whose installation serves it — ' +
-    'and an organization key from gbif_search_publishers usually wants publishingOrg. ' +
-    'Returns dataset title, description, license, record count, DOI, and the publishing ' +
-    "organization's key and name; the key goes back in as publishingOrg. " +
-    'Use to find the source dataset behind a set of records, or to explore what data collections ' +
-    'are available for a taxon, country, or organization.',
+    'Search dataset metadata by DOI, keyword, type or organization. publishingCountry identifies the publisher’s country, not where observations were made. Use publishingOrg for the publisher’s key from gbif_search_publishers and hostingOrg for the organization serving the dataset. Returns dataset key, title, description, license, record count, DOI and publisher details. For datasets with indexed records of a taxon, call gbif_occurrence_facets with taxonKey, facet DATASET_KEY and includeLabels true. Each ranked page gives dataset keys, counts and available titles. Counts default to presences. Set occurrenceStatus to ANY to include absences and follow paging notices.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
+  inputAliases: { query: 'q' },
   input: z.object({
     q: z
       .string()
       .optional()
       .describe(
-        'Free-text search across dataset title and description. An empty string leaves this filter unset. Whitespace alone is invalid.',
+        'Free-text metadata search across dataset title and description. Use doi for a dataset DOI. An empty string leaves this filter unset. Whitespace alone is invalid.',
+      ),
+    doi: z
+      .string()
+      .optional()
+      .describe(
+        'Dataset DOI such as 10.15468/aomfnb, optionally prefixed with doi: or supplied as a doi.org or dx.doi.org URL. Sent as a bare lowercase DOI and intersected with other filters. An empty string leaves this filter unset. Whitespace alone is invalid.',
       ),
     type: z
       .enum(['OCCURRENCE', 'CHECKLIST', 'METADATA', 'SAMPLING_EVENT'])
@@ -190,9 +218,8 @@ export const gbifSearchDatasets = tool('gbif_search_datasets', {
     {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.InvalidParams,
-      when: 'A string filter contains only whitespace, publishingOrg or hostingOrg is not a lowercase 8-4-4-4-12 hex UUID, publishingCountry names no country in the GBIF vocabulary, or GBIF rejected another filter value as malformed.',
-      recovery:
-        'To skip a text filter, omit it or send an empty string. Supply publishingOrg and hostingOrg exactly as gbif_search_publishers returns them in its key field — lowercase 8-4-4-4-12 hex; an organization name is not a key, and an upper-cased rendering matches nothing. publishingCountry takes a GBIF code, exact title, or enum name, ignoring case. Take a canonical code from a PUBLISHING_COUNTRY facet on gbif_occurrence_facets.',
+      when: 'A string filter contains only whitespace, doi is malformed, publishingOrg or hostingOrg is not a lowercase 8-4-4-4-12 hex UUID, publishingCountry names no country in the GBIF vocabulary, or GBIF rejected another filter value as malformed.',
+      recovery: `To skip a text filter, omit it or send an empty string. Use a dataset doi such as 10.15468/aomfnb. Supply publishingOrg and hostingOrg exactly as gbif_search_publishers returns them in its key field, in lowercase 8-4-4-4-12 hex. For publishingCountry, take a code from a PUBLISHING_COUNTRY facet on gbif_occurrence_facets. ${COUNTRY_FILTER_FORMS}`,
     },
   ],
 
@@ -211,6 +238,12 @@ export const gbifSearchDatasets = tool('gbif_search_datasets', {
 
     const violation = blankTextFilterViolation({ q: input.q });
     if (violation) throw ctx.fail('invalid_filter', violation);
+    const doi = input.doi === undefined ? undefined : datasetDoi(input.doi);
+    if (input.doi !== undefined && doi === undefined)
+      throw ctx.fail(
+        'invalid_filter',
+        'Expected doi in the form 10.<numeric registrant>/<suffix>, optionally prefixed with doi: or wrapped in a doi.org or dx.doi.org URL.',
+      );
 
     // Unlike occurrence UUIDs, the registry matches organization keys case-sensitively.
     for (const [field, value] of [
@@ -232,6 +265,7 @@ export const gbifSearchDatasets = tool('gbif_search_datasets', {
     const raw = await getGbifService().searchDatasets(
       {
         ...(input.q !== undefined && { q: input.q }),
+        ...(doi !== undefined && { doi }),
         ...(input.type && { type: input.type }),
         ...(publishingCountry !== undefined && { publishingCountry }),
         ...(input.publishingOrg !== undefined && { publishingOrg: input.publishingOrg }),
@@ -259,7 +293,7 @@ export const gbifSearchDatasets = tool('gbif_search_datasets', {
       };
     });
 
-    const totalCount = raw.count ?? 0;
+    const totalCount = searchCount(raw.count, datasets.length);
     const offset = raw.offset ?? input.offset;
     const limit = raw.limit ?? input.limit;
     const endOfRecords = raw.endOfRecords ?? true;
@@ -270,6 +304,10 @@ export const gbifSearchDatasets = tool('gbif_search_datasets', {
       datasetCount: datasets.length,
       offset,
       bothOrgFilters: input.publishingOrg !== undefined && input.hostingOrg !== undefined,
+      doi,
+      hasOtherFilters: Boolean(
+        input.q || input.type || publishingCountry || input.publishingOrg || input.hostingOrg,
+      ),
     });
     const combinedNotice = [clamp.notice, ...countryNotices, notice, overCeilingNotice(totalCount)]
       .filter(Boolean)

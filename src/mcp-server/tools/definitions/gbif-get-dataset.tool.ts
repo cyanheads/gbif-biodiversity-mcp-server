@@ -7,26 +7,57 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { getGbifService } from '@/services/gbif/gbif-service.js';
 import type { RawDatasetRecord } from '@/services/gbif/types.js';
+import { datasetDetail } from '../dataset-detail.js';
 import { clampReadLimit, readLimitSchema } from '../read-limits.js';
 import {
-  compactGeographicCoverages,
   escapeMarkdownText,
   isGbifUuid,
+  linkOrEscapedText,
   projectContacts,
-  projectTemporalCoverages,
-  resolveDatasetRecordCount,
   stripHtml,
 } from '../utils.js';
+
+function methodText(value: unknown) {
+  return typeof value === 'string' ? stripHtml(value) || undefined : undefined;
+}
+
+function datasetMethods(raw: RawDatasetRecord) {
+  const methods = raw.samplingDescription;
+  const studyExtent = methodText(methods?.studyExtent);
+  const sampling = methodText(methods?.sampling);
+  const qualityControl = methodText(methods?.qualityControl);
+  const methodSteps = Array.isArray(methods?.methodSteps)
+    ? methods.methodSteps.map(methodText).filter((step) => step !== undefined)
+    : undefined;
+  return {
+    additionalInfo: methodText(raw.additionalInfo),
+    samplingDescription:
+      studyExtent || sampling || qualityControl || methodSteps?.length
+        ? {
+            studyExtent,
+            sampling,
+            qualityControl,
+            methodSteps: methodSteps?.length ? methodSteps : undefined,
+          }
+        : undefined,
+  };
+}
 
 export const gbifGetDataset = tool('gbif_get_dataset', {
   title: 'Get Dataset',
   description:
-    "Fetch full dataset metadata by UUID key — title, description, version, publication date, registry modification date, possible duplicate (duplicateOfDatasetKey), citation text, contacts, license, DOI, record count, numConstituents (sub-datasets), temporal coverage, geographic coverage with its bounding boxes, the deletion timestamp of a dataset GBIF no longer publishes, and the publishing organization key, which gbif_search_datasets takes as publishingOrg. Use after gbif_search_datasets or when an occurrence record's datasetKey needs provenance detail. Contacts are capped by contactLimit (default 10); contactsTotal and contactsReturned report the full count.",
+    'Fetch dataset metadata by UUID from gbif_search_datasets or an occurrence record’s datasetKey. Returns title, description, homepage, version, publication and registry dates, possible duplicate (duplicateOfDatasetKey), citation, contacts, license, DOI, record count, numConstituents (sub-datasets), temporal and geographic coverage with bounding boxes, deletion timestamp and publisher key, title and country when available. Pass the publisher key to gbif_search_datasets as publishingOrg. Set includeMethods true before interpreting survey absences or trends. contactLimit defaults to 10. contactsTotal and contactsReturned report the full and displayed counts.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     datasetKey: z
       .string()
       .describe('Dataset UUID (8-4-4-4-12 hex) from gbif_search_datasets or an occurrence record.'),
+    includeMethods: z
+      .boolean()
+      .default(false)
+      .describe(
+        'Include available study extent, sampling, quality control, method steps and additional information. Defaults to false.',
+      ),
     contactLimit: readLimitSchema(z.number().int().min(0), 100)
       .default(10)
       .describe(
@@ -58,6 +89,28 @@ export const gbifGetDataset = tool('gbif_get_dataset', {
     description: z.string().optional().describe('Full dataset description. May be absent.'),
     license: z.string().optional().describe('License identifier. May be absent.'),
     doi: z.string().optional().describe('DOI for citation. May be absent.'),
+    homepage: z.string().optional().describe('Dataset homepage as supplied by GBIF.'),
+    publishingOrganizationTitle: z
+      .string()
+      .optional()
+      .describe('Name of the publishing organization.'),
+    publisherNotice: z
+      .string()
+      .optional()
+      .describe('Explains an unavailable publisher lookup and how to retry.'),
+    samplingDescription: z
+      .object({
+        studyExtent: z.string().optional().describe('Scope and coverage of the study.'),
+        sampling: z.string().optional().describe('Sampling design and procedures.'),
+        qualityControl: z.string().optional().describe('Quality checks applied to the data.'),
+        methodSteps: z.array(z.string()).optional().describe('Survey steps in the order supplied.'),
+      })
+      .optional()
+      .describe('Survey methods supplied by GBIF when includeMethods is true.'),
+    additionalInfo: z
+      .string()
+      .optional()
+      .describe('Additional dataset information when includeMethods is true.'),
     citationText: z
       .string()
       .optional()
@@ -241,7 +294,7 @@ export const gbifGetDataset = tool('gbif_get_dataset', {
       code: JsonRpcErrorCode.InvalidParams,
       when: 'datasetKey is not a UUID, or GBIF rejected the request as malformed.',
       recovery:
-        "Supply the 8-4-4-4-12 hex UUID exactly as gbif_search_datasets returns it, or as it appears in an occurrence record's datasetKey field — a dataset title or DOI is not a key.",
+        'Supply the 8-4-4-4-12 hex UUID from gbif_search_datasets or an occurrence record’s datasetKey. To resolve a DOI, pass it as doi to gbif_search_datasets.',
     },
   ],
 
@@ -296,25 +349,9 @@ export const gbifGetDataset = tool('gbif_get_dataset', {
     }
 
     return {
-      key: raw.key,
-      title: raw.title,
-      duplicateOfDatasetKey: raw.duplicateOfDatasetKey ?? undefined,
-      version: raw.version ?? undefined,
-      pubDate: raw.pubDate ?? undefined,
-      modified: raw.modified ?? undefined,
-      deleted: raw.deleted,
-      type: raw.type,
-      description: raw.description ? stripHtml(raw.description) : undefined,
-      license: raw.license,
-      doi: raw.doi,
-      citationText: raw.citation?.text,
-      publishingCountry: raw.publishingCountry,
-      publishingOrganizationKey: raw.publishingOrganizationKey,
-      ...(await resolveDatasetRecordCount(raw, ctx)),
-      numConstituents: raw.numConstituents,
+      ...(await datasetDetail(raw, ctx)),
+      ...(input.includeMethods && datasetMethods(raw)),
       ...contactFields,
-      ...projectTemporalCoverages(raw.temporalCoverages),
-      geographicCoverages: compactGeographicCoverages(raw.geographicCoverages),
     };
   },
 
@@ -364,6 +401,12 @@ export const gbifGetDataset = tool('gbif_get_dataset', {
     if (result.type) lines.push(`**Type:** ${result.type}`);
     if (result.license) lines.push(`**License:** ${result.license}`);
     if (result.doi) lines.push(`**DOI:** ${result.doi}`);
+    if (result.homepage) lines.push(`**Homepage:** ${linkOrEscapedText(result.homepage)}`);
+    if (result.publishingOrganizationTitle)
+      lines.push(
+        `**Publishing organization:** ${escapeMarkdownText(result.publishingOrganizationTitle)}`,
+      );
+    if (result.publisherNotice) lines.push(result.publisherNotice);
     if (result.publishingCountry) lines.push(`**Publishing country:** ${result.publishingCountry}`);
     if (result.publishingOrganizationKey)
       lines.push(`**Publishing organization key:** ${result.publishingOrganizationKey}`);
@@ -407,6 +450,19 @@ export const gbifGetDataset = tool('gbif_get_dataset', {
     }
     if (result.citationText) lines.push(`\n**Citation:**\n> ${result.citationText}`);
     if (result.description) lines.push(`\n${result.description}`);
+    const methods = result.samplingDescription;
+    if (methods?.studyExtent)
+      lines.push(`\n**Study extent**\n\n${escapeMarkdownText(methods.studyExtent, false)}`);
+    if (methods?.sampling)
+      lines.push(`\n**Sampling**\n\n${escapeMarkdownText(methods.sampling, false)}`);
+    if (methods?.qualityControl)
+      lines.push(`\n**Quality control**\n\n${escapeMarkdownText(methods.qualityControl, false)}`);
+    for (const [index, step] of methods?.methodSteps?.entries() ?? [])
+      lines.push(`\n**Method step ${index + 1}**\n\n${escapeMarkdownText(step, false)}`);
+    if (result.additionalInfo)
+      lines.push(
+        `\n**Additional information**\n\n${escapeMarkdownText(result.additionalInfo, false)}`,
+      );
     if (result.contactsTotal != null) {
       lines.push(`\n**Contacts:** ${result.contactsReturned ?? 0} of ${result.contactsTotal}`);
       for (const c of result.contacts ?? []) {

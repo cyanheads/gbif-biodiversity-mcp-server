@@ -28,7 +28,10 @@ describe('gbifGetOccurrence', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(getGbifService).mockReturnValue({ getOccurrence: mockGetOccurrence } as never);
+    vi.mocked(getGbifService).mockReturnValue({
+      getOccurrence: mockGetOccurrence,
+      getVerbatimName: async () => ({}),
+    } as never);
   });
 
   it('links media references independently of both file and record URLs', async () => {

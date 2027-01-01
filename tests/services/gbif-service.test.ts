@@ -109,6 +109,7 @@ describe('GbifService request headers', () => {
   });
 
   it('still requests JSON', async () => {
+    fetchMock.mockResolvedValueOnce(Response.json({ count: 9, results: [] }));
     const ctx = createMockContext();
     await makeService().countOccurrences({ taxonKey: 2435099 }, ctx);
 
@@ -220,7 +221,7 @@ describe('GbifService upstream error payload', () => {
         data: {
           reason: 'invalid_filter',
           recovery: {
-            hint: "Supply the 8-4-4-4-12 hex UUID exactly as gbif_search_datasets returns it, or as it appears in an occurrence record's datasetKey field — a dataset title or DOI is not a key.",
+            hint: 'Supply the 8-4-4-4-12 hex UUID from gbif_search_datasets or an occurrence record’s datasetKey. To resolve a DOI, pass it as doi to gbif_search_datasets.',
           },
         },
       },
@@ -545,7 +546,9 @@ describe('GbifService request deadline', () => {
       timeoutMs: 10_000,
     });
 
-    const pending = service.getSpecies(2435099, createMockContext()).catch((e: unknown) => e);
+    const pending = service
+      .getDataset('4fa7b334-ce0d-4e88-aaae-2e0c138d049e', createMockContext())
+      .catch((e: unknown) => e);
     await vi.advanceTimersByTimeAsync(120_000);
     const err = await pending;
 
@@ -553,6 +556,23 @@ describe('GbifService request deadline', () => {
     expect((err as McpError).code).toBe(JsonRpcErrorCode.Timeout);
     expect((err as McpError).message).toContain('GBIF API request timed out after 10000ms');
     expect((err as McpError).data).toMatchObject({ timeoutMs: 10_000 });
+  });
+
+  it('bounds the entire species lookup including retries before requesting a related page', async () => {
+    vi.useFakeTimers();
+    const fetch = hangingFetch();
+    vi.stubGlobal('fetch', fetch);
+    const service = new GbifService(appConfig, storage, {
+      baseUrl: 'https://api.gbif.org/v1',
+      timeoutMs: 10_000,
+    });
+    const pending = service
+      .getSpecies(2435099, createMockContext())
+      .catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(await pending).toMatchObject({ code: JsonRpcErrorCode.Timeout });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    for (const [, init] of fetch.mock.calls) expect(init.signal?.aborted).toBe(true);
   });
 
   it('bounds retries and backoff on the primary before fetching related occurrences', async () => {
@@ -617,7 +637,11 @@ describe('GbifService request deadline', () => {
     vi.useFakeTimers();
     const fetch = hangingFetch();
     vi.stubGlobal('fetch', fetch);
-    const pending = makeService().getDatasetOccurrenceCount(
+    const service = new GbifService(appConfig, storage, {
+      baseUrl: 'https://api.gbif.org/v1',
+      timeoutMs: 10_000,
+    });
+    const pending = service.getDatasetOccurrenceCount(
       '4fa7b334-ce0d-4e88-aaae-2e0c138d049e',
       createMockContext(),
     );
@@ -1348,12 +1372,13 @@ describe('GbifService.countOccurrences endpoint', () => {
     expect(url.searchParams.get('scientificName')).toBe('Panthera leo');
   });
 
-  it('reports zero when the search response carries no count', async () => {
-    fetchMock.mockResolvedValue(new Response(JSON.stringify({ results: [] })));
-
-    const count = await service().countOccurrences({ taxonKey: 1 }, createMockContext());
-
-    expect(count).toBe(0);
+  it('requires an explicit zero even though a limit=0 page has no rows', async () => {
+    fetchMock.mockResolvedValueOnce(Response.json({ results: [] }));
+    await expect(
+      service().countOccurrences({ taxonKey: 1 }, createMockContext()),
+    ).rejects.toMatchObject({ code: JsonRpcErrorCode.SerializationError });
+    fetchMock.mockResolvedValueOnce(Response.json({ count: 0, results: [] }));
+    await expect(service().countOccurrences({ taxonKey: 1 }, createMockContext())).resolves.toBe(0);
   });
 });
 

@@ -7,11 +7,11 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { getServerConfig } from '@/config/server-config.js';
 import { CHECKLIST_KEY_VALUES } from '@/services/gbif/types.js';
+import { higherRankGuidance, tieGuidance } from '../match-guidance.js';
 import { clampReadLimit } from '../read-limits.js';
+import { speciesStatusFields } from '../species-status.js';
 import {
   escapeMarkdownText,
-  higherRankNote,
-  isAmbiguousMatchNote,
   kingdomMismatch,
   matchKeyFields,
   matchName,
@@ -45,7 +45,7 @@ const namesSchema = z.array(entrySchema).min(1);
 export const gbifBulkMatchSpecies = tool('gbif_bulk_match_species', {
   title: 'Bulk Match Species Names',
   description:
-    "Resolve up to 50 scientific names to GBIF backbone taxon keys in one call — the batch counterpart to gbif_match_species for checklist, inventory, and species-list workflows that would otherwise need one round trip per name. Each name is matched independently and results are returned in input order, one entry per processed name. An entry is a name string, or { name, kingdom } to give that one name a kingdom hint: a name shared across kingdoms, such as Oenanthe (a bird genus and a plant genus), matches nothing until its entry names one, while a kingdom applied to every name would move the others (Parus major under Plantae matches the pear Pyrus major). By default, an oversized batch processes the first 50 and returns the remaining entries, as submitted, in unprocessedNames. A name GBIF matched at a higher rank yields matchType HIGHERRANK with a note naming the taxon matched and what its key covers: that whole taxon, or its accepted taxon when it is a synonym — a misspelled species can fall back to its genus or kingdom at a confidence above 90, and a bare genus name carries the label too, matched as that genus. A name with no match yields matchType NONE (no key) instead of failing the batch, with a note carrying GBIF's explanation when it gives one, such as several equal matches for a name shared across kingdoms; a per-name lookup failure yields matchType ERROR carrying that name's error message and, when the failure was classified, a machine-readable reason — the rest of the batch is unaffected, and the call as a whole still succeeds unless the deployment cannot reach the Catalogue of Life route checklistKey needs (a GBIF_BASE_URL not ending in /v1), which fails the call. When the name GBIF matched is a synonym — the queried name, or the higher taxon a HIGHERRANK match falls back to — taxonKey is the accepted taxon it resolves to, matchedTaxonKey carries the synonym's own key, and acceptedName names the accepted taxon whenever GBIF's answer does. checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b matches the whole batch against the Catalogue of Life eXtended Release instead of the backbone, which GBIF no longer updates; its keys come back as strings in checklistTaxonKey and checklistMatchedTaxonKey, with no taxonKey, and the occurrence tools take checklistTaxonKey under that name, with the same checklistKey. Common names are not supported — use gbif_search_species for vernacular searches. Below confidence 80, review the match.",
+    "Resolve up to 50 scientific names to GBIF backbone taxon keys in one call — the batch counterpart to gbif_match_species for checklist, inventory, and species-list workflows that would otherwise need one round trip per name. Each name is matched independently and results are returned in input order, one entry per processed name. An entry is a name string, or { name, kingdom } to give that one name a kingdom hint: a name shared across kingdoms, such as Oenanthe (a bird genus and a plant genus), matches nothing until its entry names one, while a kingdom applied to every name would move the others (Parus major under Plantae matches the pear Pyrus major). By default, an oversized batch processes the first 50 and returns the remaining entries, as submitted, in unprocessedNames. A name GBIF matched at a higher rank yields matchType HIGHERRANK with a note naming the taxon matched and what its key covers: that whole taxon, or its accepted taxon when it is a synonym — a misspelled species can fall back to its genus or kingdom at a confidence above 90, and a bare genus name carries the label too, matched as that genus. A name with no match yields matchType NONE (no key) instead of failing the batch, with a note carrying GBIF's explanation when it gives one, such as several equal matches for a name shared across kingdoms; a per-name lookup failure yields matchType ERROR carrying that name's error message and, when the failure was classified, a machine-readable reason — the rest of the batch is unaffected, and the call as a whole still succeeds unless the deployment cannot reach the Catalogue of Life route checklistKey needs (a GBIF_BASE_URL not ending in /v1), which fails the call. When the name GBIF matched is a synonym — the queried name, or the higher taxon a HIGHERRANK match falls back to — taxonKey is the accepted taxon it resolves to, matchedTaxonKey carries the synonym's own key, and acceptedName names the accepted taxon whenever GBIF's answer does. checklistKey 7ddf754f-d193-4cc9-b351-99906754a03b matches the whole batch against the Catalogue of Life eXtended Release instead of the backbone, which GBIF no longer updates; its keys come back as strings in checklistTaxonKey and checklistMatchedTaxonKey, with no taxonKey, and the occurrence tools take checklistTaxonKey under that name, with the same checklistKey. For ties across ranks, retry the name in gbif_match_species with rank. Catalogue of Life species matches include IUCN data when GBIF supplies a source ID. Common names are not supported — use gbif_search_species for vernacular searches. Below confidence 80, review the match.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     names: (getServerConfig().clampReadLimits ? namesSchema : namesSchema.max(50)).describe(
@@ -112,6 +112,7 @@ export const gbifBulkMatchSpecies = tool('gbif_bulk_match_species', {
               .describe(
                 'Catalogue of Life key of the name that actually matched. Present only when it differs from checklistTaxonKey — that is, when a synonym was resolved to its accepted taxon.',
               ),
+            ...speciesStatusFields,
             acceptedName: z
               .string()
               .optional()
@@ -148,7 +149,7 @@ export const gbifBulkMatchSpecies = tool('gbif_bulk_match_species', {
               .string()
               .optional()
               .describe(
-                "On HIGHERRANK, names the taxon and rank GBIF matched and what the key covers. On any match, flags a returned kingdom that differs from the entry’s hint unless the hint matches the Catalogue of Life domain. On NONE, GBIF's explanation when available, with a kingdom retry for ties on entries without a kingdom. Absent when none applies.",
+                "On HIGHERRANK, names the taxon and rank GBIF matched and what the key covers. On any match, flags a returned kingdom that differs from the entry’s hint unless the hint names a Catalogue of Life ancestor above kingdom. On NONE, GBIF's explanation when available, with exact alternatives and rank or kingdom guidance for ties. Absent when none applies.",
               ),
             error: z
               .string()
@@ -213,18 +214,10 @@ export const gbifBulkMatchSpecies = tool('gbif_bulk_match_species', {
         const name = typeof entry === 'string' ? entry : entry.name;
         const kingdom = typeof entry === 'string' ? undefined : entry.kingdom || undefined;
         try {
-          const answer = await matchName(
-            { name, strict: input.strict, ...(kingdom !== undefined && { kingdom }) },
-            input.checklistKey,
-            ctx,
-          );
+          const query = { name, strict: input.strict, ...(kingdom !== undefined && { kingdom }) };
+          const answer = await matchName(query, input.checklistKey, ctx);
           if (answer.kind === 'none') {
-            // GBIF's note is the only explanation a NONE carries; a tie across kingdoms is
-            // resolved by this entry's own kingdom, so the pointer goes while it has none.
-            const retry =
-              isAmbiguousMatchNote(answer.note) && kingdom === undefined
-                ? ' Resubmit this name as an entry with kingdom set (such as Animalia or Plantae) to choose between them.'
-                : '';
+            const retry = await tieGuidance(answer.note, query, input.checklistKey, true, ctx);
             return {
               name,
               matchType: 'NONE',
@@ -234,15 +227,19 @@ export const gbifBulkMatchSpecies = tool('gbif_bulk_match_species', {
           const { taxon } = answer;
           const notes = [];
           if (taxon.matchType === 'HIGHERRANK') {
-            notes.push(
-              `${higherRankNote(name, taxon)} If a narrower taxon was meant, check the spelling; with strict: true GBIF matches each name itself or answers NONE, never a taxon above it.`,
-            );
+            notes.push(higherRankGuidance(name, taxon, true));
           }
-          const mismatch = kingdomMismatch(kingdom, taxon.classification.kingdom, taxon.domain);
+          const mismatch = kingdomMismatch(
+            kingdom,
+            taxon.classification.kingdom,
+            taxon.kingdomAncestors,
+          );
           if (mismatch) notes.push(mismatch);
           return {
             name,
             ...matchKeyFields(taxon.key),
+            ...(taxon.iucnRedListCategory && { iucnRedListCategory: taxon.iucnRedListCategory }),
+            ...(taxon.iucnTaxonId && { iucnTaxonId: taxon.iucnTaxonId }),
             ...(taxon.acceptedName !== undefined && { acceptedName: taxon.acceptedName }),
             scientificName: taxon.scientificName,
             canonicalName: taxon.canonicalName,
@@ -261,6 +258,7 @@ export const gbifBulkMatchSpecies = tool('gbif_bulk_match_species', {
            */
           if (
             ctx.signal.aborted ||
+            (err instanceof Error && err.name === 'AbortError') ||
             (err instanceof McpError && err.code === JsonRpcErrorCode.ConfigurationError)
           ) {
             throw err;
@@ -316,6 +314,9 @@ export const gbifBulkMatchSpecies = tool('gbif_bulk_match_species', {
         );
       }
       if (r.acceptedName) lines.push(`**Accepted name:** ${escapeMarkdownText(r.acceptedName)}`);
+      if (r.iucnRedListCategory)
+        lines.push(`**IUCN Red List:** ${escapeMarkdownText(r.iucnRedListCategory)}`);
+      if (r.iucnTaxonId) lines.push(`**IUCN taxon ID:** ${escapeMarkdownText(r.iucnTaxonId)}`);
       if (r.rank) lines.push(`**Rank:** ${r.rank}`);
       if (r.status) lines.push(`**Status:** ${r.status}`);
       lines.push(`**Match type:** ${r.matchType}`);

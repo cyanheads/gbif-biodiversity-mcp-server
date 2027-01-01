@@ -1113,7 +1113,7 @@ describe('gbifMatchSpecies', () => {
       };
       expect(error.data.reason).toBe('no_match');
       expect(error.message).toBe(
-        'No Catalogue of Life match for "Oenanthe" — GBIF reported "Multiple equal matches for Oenanthe". Retry with kingdom set (such as Animalia or Plantae) to choose between them.',
+        'No Catalogue of Life match for "Oenanthe" — GBIF reported "Multiple equal matches for Oenanthe". Retry with kingdom set for a tie across kingdoms. For a tie across ranks, use gbif_match_species with rank and the same checklist. To inspect an exact candidate directly, including an unsupported rank, use gbif_get_species with its key.',
       );
       expect(textOf(result.content)).toContain('No Catalogue of Life match');
     });

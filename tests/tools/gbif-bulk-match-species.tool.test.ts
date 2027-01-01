@@ -342,7 +342,7 @@ describe('gbifBulkMatchSpecies', () => {
             status: 'ACCEPTED',
             confidence: 92,
             matchType: 'HIGHERRANK',
-            note: 'GBIF returned a higher-rank match for "Turdus imaginarius" (matchType HIGHERRANK): Turdus, rank GENUS. taxonKey 2490714 covers that whole taxon, so the occurrence tools given it count and return records across all of it. If a narrower taxon was meant, check the spelling; with strict: true GBIF matches each name itself or answers NONE, never a taxon above it.',
+            note: 'GBIF returned a higher-rank match for "Turdus imaginarius" (matchType HIGHERRANK): Turdus, rank GENUS. taxonKey 2490714 covers that whole taxon, so the occurrence tools given it count and return records across all of it. If a narrower taxon was meant, check the spelling. With strict: true GBIF matches each name itself or answers NONE, never a taxon above it. To find records by the publisher’s whole name, try verbatimScientificName on the occurrence tools without the higher taxon key.',
           },
           { name: 'Zzxqq notaspecies', matchType: 'NONE' },
           {
@@ -380,7 +380,7 @@ describe('gbifBulkMatchSpecies', () => {
           '**Status:** ACCEPTED',
           '**Match type:** HIGHERRANK',
           '**Confidence:** 92/100',
-          '**Note:** GBIF returned a higher-rank match for "Turdus imaginarius" &#40;matchType HIGHERRANK&#41;: Turdus, rank GENUS. taxonKey 2490714 covers that whole taxon, so the occurrence tools given it count and return records across all of it. If a narrower taxon was meant, check the spelling; with strict: true GBIF matches each name itself or answers NONE, never a taxon above it.',
+          '**Note:** GBIF returned a higher-rank match for "Turdus imaginarius" &#40;matchType HIGHERRANK&#41;: Turdus, rank GENUS. taxonKey 2490714 covers that whole taxon, so the occurrence tools given it count and return records across all of it. If a narrower taxon was meant, check the spelling. With strict: true GBIF matches each name itself or answers NONE, never a taxon above it. To find records by the publisher’s whole name, try verbatimScientificName on the occurrence tools without the higher taxon key.',
           '## Zzxqq notaspecies',
           '**Match type:** NONE',
           '## Felis leo',
@@ -481,9 +481,9 @@ describe('gbifBulkMatchSpecies', () => {
     expect(entry).toMatchObject({ name: 'Oenanthe', matchType: 'NONE' });
     expect(entry).not.toHaveProperty('taxonKey');
     expect(entry.note).toBe(
-      'GBIF reported "Multiple equal matches for Oenanthe". Resubmit this name as an entry with kingdom set (such as Animalia or Plantae) to choose between them.',
+      'GBIF reported "Multiple equal matches for Oenanthe". Resubmit this name as an entry with kingdom set for a tie across kingdoms. For a tie across ranks, use gbif_match_species with rank and the same checklist. To inspect an exact candidate directly, including an unsupported rank, use gbif_get_species with its key.',
     );
-    expect(entry.note).not.toContain('gbif_match_species');
+    expect(entry.note).toContain('gbif_match_species with rank');
     expect(textOf(result.content)).toContain('Multiple equal matches for Oenanthe');
     expect(textOf(result.content)).toContain('Resubmit this name as an entry with kingdom set');
   });
@@ -795,6 +795,7 @@ describe('gbifBulkMatchSpecies', () => {
         { name: 'Oenanthe', strict: false },
         { name: 'Oenanthe', strict: false, kingdom: 'Animalia' },
         { name: 'Prunella', strict: false, kingdom: 'Plantae' },
+        { name: 'Oenanthe', strict: false },
       ]);
       const [tie, bird, plant] = (
         result.structuredContent as { results: Record<string, unknown>[] }
@@ -832,7 +833,9 @@ describe('gbifBulkMatchSpecies', () => {
 
       const [entry] = (result.structuredContent as { results: Record<string, unknown>[] }).results;
       assert.isDefined(entry);
-      expect(entry.note).toBe('GBIF reported "Multiple equal matches for Oenanthe".');
+      expect(entry.note).toBe(
+        'GBIF reported "Multiple equal matches for Oenanthe". For a tie across ranks, use gbif_match_species with rank and the same checklist. To inspect an exact candidate directly, including an unsupported rank, use gbif_get_species with its key.',
+      );
     });
 
     it('sends an object entry without kingdom as the plain string would', async () => {
@@ -956,6 +959,7 @@ describe('gbifBulkMatchSpecies', () => {
         { name: 'Parus caeruleus', strict: false, checklistKey: COL_XR },
         { name: 'Oenanthe', strict: false, kingdom: 'Animalia', checklistKey: COL_XR },
         { name: 'Oenanthe', strict: false, checklistKey: COL_XR },
+        { name: 'Oenanthe', strict: false, checklistKey: COL_XR },
       ]);
       const [synonym, bird, tie] = (
         result.structuredContent as { results: Record<string, unknown>[] }
@@ -1008,7 +1012,7 @@ describe('gbifBulkMatchSpecies', () => {
       });
 
       expect(mockMatchChecklistSpecies).not.toHaveBeenCalled();
-      expect(mockMatchSpecies).toHaveBeenCalledTimes(6);
+      expect(mockMatchSpecies).toHaveBeenCalledTimes(8);
       expect(backbone.structuredContent).toEqual(omitted.structuredContent);
       expect(backbone.content).toEqual(omitted.content);
     });
